@@ -220,12 +220,17 @@ namespace UniversalUtilities.Tests
                         grid.LockedColumnCount = 2;
                         Assert.IsTrue(grid.ResetLayout());
                         CollectionAssert.AreEqual(new[] { "Name", "Value", "Alarm" }, Order(grid));
-                        // 用当前冻结边界不同的历史文件验证加载。
+                        // 用当前冻结边界不同的历史文件验证加载：锁定列固定为列定义顺序的前 N 列，
+                        // 文件只能调整未锁定列的相对顺序，不能改变“哪些列被锁定”。
                         File.WriteAllText(path, "{\"version\":2,\"dpi\":96,\"columns\":[{\"key\":\"Name\",\"visible\":true,\"width\":100},{\"key\":\"Alarm\",\"visible\":true,\"width\":100},{\"key\":\"Value\",\"visible\":true,\"width\":100}]}");
                         Assert.IsTrue(grid.LoadLayout(), grid.LastLayoutError);
-                        CollectionAssert.AreEqual(new[] { "Name", "Alarm", "Value" }, Order(grid));
-                        Assert.IsTrue(grid.Columns[2].Frozen);
-                        Assert.IsFalse(grid.Columns[1].Frozen);
+                        CollectionAssert.AreEqual(new[] { "Name", "Value", "Alarm" }, Order(grid));
+                        Assert.IsTrue(grid.Columns[0].Frozen);
+                        Assert.IsTrue(grid.Columns[1].Frozen);
+                        Assert.IsFalse(grid.Columns[2].Frozen);
+                        Assert.IsTrue(grid.IsColumnLocked("Name"));
+                        Assert.IsTrue(grid.IsColumnLocked("Value"));
+                        Assert.IsFalse(grid.IsColumnLocked("Alarm"));
                         Assert.IsTrue(grid.ResetLayout());
                     }
                 }

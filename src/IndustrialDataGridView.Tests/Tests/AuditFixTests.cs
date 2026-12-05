@@ -174,16 +174,20 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void DPI布局回放_不恢复旧显隐且重算最小宽度()
+        public void DPI布局回放_不恢复旧显隐且保留宿主最小宽度()
         {
             WithLayout((grid, dir) => {
                 Assert.IsTrue(grid.SaveLayout()); Assert.IsTrue(grid.LoadLayout()); grid.HideColumn("Value");
                 var type = typeof(IndustrialDataGridView<object[]>);
                 type.GetField("layoutWidthsChangedByUser", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(grid, false);
                 type.GetField("loadedLayoutDpi", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(grid, 0);
+                // 宿主运行期设置的最小宽度要保留（按 DPI 换算），不能被回放退回列定义值。
                 grid.Columns[1].MinimumWidth = 99;
                 type.GetMethod("ReapplyLoadedLayoutIfDpiChanged", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(grid, null);
-                Assert.IsFalse(grid.Columns[1].Visible); Assert.AreEqual(20, grid.Columns[1].MinimumWidth);
+                Assert.IsFalse(grid.Columns[1].Visible);
+                Assert.AreEqual(99, grid.Columns[1].MinimumWidth);
+                // 宿主没改过的列仍按列定义重算。
+                Assert.AreEqual(5, grid.Columns[0].MinimumWidth);
             });
         }
 

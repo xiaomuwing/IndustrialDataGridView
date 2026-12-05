@@ -8,10 +8,18 @@
     <LangVersion>7.3</LangVersion>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
+    <!-- 本目录不再保留源码副本：只编译下面链接进来的共享文件，新增源码请加到根目录 src/。 -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <!-- .NET 10 设计器分析器要求为可序列化属性补充设计器元数据；移植版先保留原属性行为。 -->
     <NoWarn>$(NoWarn);WFO1000</NoWarn>
   </PropertyGroup>
+  <!-- 源码与根目录 .NET Framework 版共用同一份文件，避免两份副本走样。 -->
+  <ItemGroup>
+    <Compile Include="..\..\..\src\IndustrialDataGridView\IndustrialDataGridView.cs" Link="IndustrialDataGridView.cs" />
+    <Compile Include="..\..\..\src\IndustrialDataGridView\ColumnStruct.cs" Link="ColumnStruct.cs" />
+    <Compile Include="..\..\..\src\IndustrialDataGridView\InternalLog.cs" Link="InternalLog.cs" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
   </ItemGroup>

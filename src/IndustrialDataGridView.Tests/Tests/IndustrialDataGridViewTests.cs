@@ -426,7 +426,9 @@ namespace UniversalUtilities.Tests
                 {
                     grid.BindingContext = new BindingContext();
                     grid.DataSource = grid.Table;
-                    Assert.AreEqual(DataGridViewColumnSortMode.Automatic, grid.Columns[0].SortMode);
+                    // 可排序列由控件自己处理表头点击（Programmatic），这样 Shift+单击才能追加排序列。
+                    Assert.AreEqual(DataGridViewColumnSortMode.Programmatic, grid.Columns[0].SortMode);
+                    Assert.AreEqual(DataGridViewColumnSortMode.NotSortable, grid.Columns[1].SortMode);
 
                     var items = Rows(4);
                     grid.ShowRows(items);

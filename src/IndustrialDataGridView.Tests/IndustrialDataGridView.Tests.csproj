@@ -52,6 +52,7 @@
     <Compile Include="Tests\AuditFixTests.cs" />
     <Compile Include="Tests\FollowupTests.cs" />
     <Compile Include="Tests\ReviewBoundaryTests.cs" />
+    <Compile Include="Tests\ReviewFixTests.cs" />
     <Compile Include="..\IndustrialDataGridView.Demo\DemoGrid.cs">
       <Link>Demo\DemoGrid.cs</Link>
     </Compile>

@@ -49,9 +49,18 @@ namespace UniversalUtilities.Tests
                 var child = new DataTable("Child"); child.Columns.Add("Id", typeof(string)); child.Rows.Add("A");
                 child.Constraints.Add(new ForeignKeyConstraint(parent.Columns[0], child.Columns[0]));
                 ds.Tables.Add(child);
+#if NET10_0_OR_GREATER
+                // .NET 10 在建立 DataRelation 时即拒绝跨 DataSet 的外键关系，
+                // 因此“关联表携带外部外键”的控件配置错误分支无法在 .NET 10 正常构造。
+                var ex = Assert.ThrowsExactly<InvalidOperationException>(() =>
+                    ds.Relations.Add("Link", grid.Table.Columns[0], child.Columns[0], false));
+                StringAssert.Contains(ex.Message, "DataSets");
+#else
                 ds.Relations.Add("Link", grid.Table.Columns[0], child.Columns[0], false);
                 var ex = Assert.ThrowsExactly<InvalidOperationException>(() => grid.ShowRows(new[] { new object[] { "B", 2 } }));
-                StringAssert.Contains(ex.Message, "DataSet"); Assert.AreSame(original, grid.GetItemAt(0));
+                StringAssert.Contains(ex.Message, "DataSet");
+#endif
+                Assert.AreSame(original, grid.GetItemAt(0));
             }});
         }
 

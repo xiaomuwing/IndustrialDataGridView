@@ -32,8 +32,10 @@ namespace UniversalUtilities
     /// </para>
     /// <para>
     /// 列顺序可由用户在运行时拖拽调整，布局文件按显示顺序保存并在下次加载时恢复；
-    /// <see cref="LockedColumnCount"/> 指定的最左侧 N 列会冻结且始终可见，不参与换序和隐藏。
-    /// 每列是否允许点击列头排序由 <see cref="ColumnStruct.sortable"/> 控制。
+    /// <see cref="LockedColumnCount"/> 指定的列定义顺序前 N 列会冻结且始终可见，不参与换序和隐藏，
+    /// 布局文件只能调整其余列的相对顺序。
+    /// 每列是否允许点击列头排序由 <see cref="ColumnStruct.sortable"/> 控制；单击列头按该列排序，
+    /// Shift+单击把该列追加为第二排序列，也可以用 <see cref="SortBy"/> 直接设置多列排序。
     /// 排序后显示顺序与数据顺序不再一致，<see cref="CellUpdate"/> 的行号仍为 DataTable 数据行号；
     /// 只刷新可见区的调用方应使用 <see cref="GetVisibleDataRowIndexes"/> 把显示行映射为数据行。
     /// </para>
@@ -89,8 +91,12 @@ namespace UniversalUtilities
         private const int LogicalDpi = 96;
         private const int ColumnWidthSaveDelayMs = 500;
         private const int MaxPendingUpdates = 100000;
-        private const int MaxDrainBatchSize = 512;
+        /// <summary>单批条数上限。只是保险值：正常情况下由 <see cref="DrainTimeBudgetMs"/> 先触发，
+        /// 让出消息循环的节奏不变，同时不再把每批固定卡在很小的条数上。</summary>
+        private const int MaxDrainBatchSize = 2048;
         private const int DrainTimeBudgetMs = 8;
+        /// <summary>每批最多拼多少条详细失败信息；超出后只计数，避免批量失败时大量字符串分配。</summary>
+        private const int MaxCellErrorDetailsPerBatch = 8;
         private const long CellErrorLogIntervalTicks = 5 * TimeSpan.TicksPerSecond;
 
         private readonly DataTable dataTable;
@@ -108,8 +114,13 @@ namespace UniversalUtilities
         private readonly Dictionary<DataRow, T> rowMap = new Dictionary<DataRow, T>();
         private readonly List<DataGridViewColumn> lockedColumns = new List<DataGridViewColumn>();
         private readonly Dictionary<string, int> baseColumnWidths = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> appliedMinimumWidths = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, HeaderWidthCacheEntry> headerWidthCache = new Dictionary<string, HeaderWidthCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> userSizedColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<SortColumn> sortColumns = new List<SortColumn>();
 
         private Font appliedFont;
+        private string defaultFontFamily;
         private bool columnWidthSavePending;
         private int layoutSaveRetryCount;
         private bool loadingLayout;
@@ -127,7 +138,11 @@ namespace UniversalUtilities
         private DataRow conversionRow;
         private bool lockedColumnRestorePending;
         private bool enforcingLockedColumns;
+        private bool forcingColumnVisibility;
         private bool autoFittingWidths;
+        private int cachedRowHeightBase = -1;
+        private int cellErrorDetailCount;
+        private string appliedSortExpression;
         private string alarmColumnKey;
         private int alarmColumnIndex = -1;
         private Color alarmRowBackColor = Color.Red;
@@ -209,6 +224,7 @@ namespace UniversalUtilities
             CellFormatting += OnCellFormattingInternal;
             ColumnDisplayIndexChanged += OnColumnDisplayIndexChangedInternal;
             ColumnStateChanged += OnColumnStateChangedInternal;
+            ColumnHeaderMouseClick += OnColumnHeaderMouseClickInternal;
             Scroll += OnScrollUpdateRowHeights;
             Resize += OnResizeUpdateRowHeights;
             CellStyleContentChanged += delegate { ScheduleStyleMetrics(); };
@@ -245,8 +261,8 @@ namespace UniversalUtilities
         }
 
         /// <summary>
-        /// 从左侧第一列开始锁定的列数，默认 1。锁定列固定显示在左侧（Frozen=true）、始终可见，
-        /// 且不允许用户拖拽换序；运行时换序只作用于未锁定列。
+        /// 锁定的列数，默认 1。锁定列是列定义顺序的前 N 列，固定显示在最左侧（Frozen=true）、始终可见，
+        /// 且不允许用户拖拽换序；运行时换序与布局文件只影响未锁定列的相对顺序，不会改变哪些列被锁定。
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">值小于 0 或大于当前列数。</exception>
         public int LockedColumnCount
@@ -409,7 +425,20 @@ namespace UniversalUtilities
                 return false;
             }
 
-            object value = row[alarmColumnIndex];
+            return IsAlarmValue(row[alarmColumnIndex]);
+        }
+
+        /// <summary>
+        /// 判断报警列的值是否表示报警。默认规则：布尔真、非零数值（含 NaN 与无穷大）、能解析为 true 的字符串。
+        /// </summary>
+        /// <param name="value">报警列的当前值（可能是 <see cref="DBNull"/>）。</param>
+        /// <returns>该行应按报警行着色时返回 <see langword="true"/>。</returns>
+        /// <remarks>
+        /// 需要多级状态（Warning/Critical 等枚举或状态文本）时在派生类重写本方法；
+        /// 它在每次绘制单元格时都会调用，实现应保持无副作用且尽量轻量。
+        /// </remarks>
+        protected virtual bool IsAlarmValue(object value)
+        {
             if (value == null || value == DBNull.Value)
             {
                 return false;
@@ -425,10 +454,13 @@ namespace UniversalUtilities
             }
             try
             {
-                return Convert.ToInt64(value) != 0L;
+                // 不能用 Convert.ToInt64：它把 |x| ≤ 0.5 的小数取整成 0，超出 long 范围时还会抛 OverflowException，
+                // 两种情况都把非零值漏报为不报警，后者还会让每次绘制都走一次异常。
+                return Convert.ToDouble(value) != 0d;
             }
             catch (Exception)
             {
+                // 报警列只允许布尔、数值或字符串类型，正常不会走到这里；非数值类型按不报警处理。
                 return false;
             }
         }
@@ -523,7 +555,8 @@ namespace UniversalUtilities
             // 关联表的数据也是外键验证的一部分；仅 Clone 当前表不能验证跨表约束。
             var items = new List<T>(rows.Count);
             var valuesList = new List<object[]>(rows.Count);
-            using (DataSet stagedSet = CreateValidationDataSet())
+            HashSet<DataTable> relatedTables;
+            using (DataSet stagedSet = CreateValidationDataSet(out relatedTables))
             using (DataTable staged = stagedSet == null ? dataTable.Clone()
                 : stagedSet.Tables[dataTable.TableName, dataTable.Namespace])
             {
@@ -533,11 +566,18 @@ namespace UniversalUtilities
                 for (int i = 0; i < rows.Count; i++)
                 {
                     T item = rows[i];
-                    staged.Rows.Add(GetRowValuesChecked(item, i));
+                    object[] values = GetRowValuesChecked(item, i);
+                    staged.Rows.Add(values);
+                    // 暂存表与实际表的列类型、区域设置完全一致，转换结果相同；
+                    // 直接复用这份值写入实际表，省掉逐行再读回一份 ItemArray 的开销。
+                    valuesList.Add(values);
                     items.Add(item);
                 }
-                if (stagedSet != null) stagedSet.EnforceConstraints = enforce;
-                foreach (DataRow row in staged.Rows) valuesList.Add(row.ItemArray);
+                if (stagedSet != null)
+                {
+                    ImportRelatedRows(stagedSet, staged, relatedTables);
+                    stagedSet.EnforceConstraints = enforce;
+                }
             }
 
             SuspendLayout();
@@ -586,14 +626,28 @@ namespace UniversalUtilities
             foreach (Constraint constraint in dataTable.Constraints)
             {
                 var foreignKey = constraint as ForeignKeyConstraint;
-                if (foreignKey != null && (dataTable.DataSet == null || foreignKey.RelatedTable.DataSet != dataTable.DataSet))
+                if (foreignKey == null) continue;
+
+                DataTable relatedTable;
+                try
+                {
+                    // .NET 10 会在访问 RelatedTable 时直接拒绝跨 DataSet 的关系。
+                    relatedTable = foreignKey.RelatedTable;
+                }
+                catch (InvalidOperationException)
+                {
+                    throw new InvalidOperationException("外键验证要求父子表位于同一 DataSet；独立 DataTable 上的外键不受支持。");
+                }
+
+                if (dataTable.DataSet == null || relatedTable.DataSet != dataTable.DataSet)
                     throw new InvalidOperationException("外键验证要求父子表位于同一 DataSet；独立 DataTable 上的外键不受支持。");
             }
         }
 
-        private DataSet CreateValidationDataSet()
+        private DataSet CreateValidationDataSet(out HashSet<DataTable> relatedTables)
         {
             DataSet source = dataTable.DataSet;
+            relatedTables = null;
             if (source == null) return null;
             // 保留关系/表达式/命名空间等完整结构；无关大表仅有空结构，不导入数据。
             var neighbors = new Dictionary<DataTable, HashSet<DataTable>>();
@@ -603,13 +657,25 @@ namespace UniversalUtilities
                 foreach (Constraint constraint in table.Constraints)
                     if (constraint is ForeignKeyConstraint foreignKey)
                     {
-                        if (!neighbors.ContainsKey(foreignKey.RelatedTable))
+                        DataTable relatedTable;
+                        try
+                        {
+                            // .NET 10 禁止访问跨 DataSet 的 RelatedTable；视为外部依赖并跳过。
+                            relatedTable = foreignKey.RelatedTable;
+                        }
+                        catch (InvalidOperationException)
                         {
                             externalReferences.Add(table);
                             continue;
                         }
-                        neighbors[table].Add(foreignKey.RelatedTable);
-                        neighbors[foreignKey.RelatedTable].Add(table);
+
+                        if (!neighbors.ContainsKey(relatedTable))
+                        {
+                            externalReferences.Add(table);
+                            continue;
+                        }
+                        neighbors[table].Add(relatedTable);
+                        neighbors[relatedTable].Add(table);
                     }
             // createConstraints=false 的关系也可能供 Parent/Child 表达式使用。
             foreach (DataRelation relation in source.Relations)
@@ -633,15 +699,108 @@ namespace UniversalUtilities
             try
             {
                 staged.EnforceConstraints = false;
-                foreach (DataTable table in source.Tables)
-                {
-                    if (table == dataTable || !related.Contains(table)) continue;
-                    DataTable target = staged.Tables[table.TableName, table.Namespace];
-                    foreach (DataRow row in table.Rows) target.ImportRow(row);
-                }
+                relatedTables = related;
                 return staged;
             }
             catch { staged.Dispose(); throw; }
+        }
+
+        /// <summary>
+        /// 把关联表数据导入暂存集。直接父表只导入新行实际引用到的键值行，其余关联表整表导入：
+        /// 既保留跨表外键与表达式校验，又避免每次全量重建都复制整张父表。
+        /// </summary>
+        private void ImportRelatedRows(DataSet stagedSet, DataTable staged, HashSet<DataTable> related)
+        {
+            DataSet source = dataTable.DataSet;
+            if (source == null || related == null) return;
+
+            // 其它关联表引用到的表不能裁剪，否则会破坏那些表的校验与表达式。
+            var protectedTables = new HashSet<DataTable>();
+            foreach (DataTable table in related)
+            {
+                if (table == dataTable) continue;
+                foreach (Constraint constraint in table.Constraints)
+                {
+                    var foreignKey = constraint as ForeignKeyConstraint;
+                    if (foreignKey == null) continue;
+                    try { protectedTables.Add(foreignKey.RelatedTable); }
+                    catch (InvalidOperationException) { /* 跨 DataSet 的关系无法读取，保守处理：不裁剪 */ protectedTables.Add(table); }
+                }
+            }
+            foreach (DataRelation relation in source.Relations)
+            {
+                DataTable parent = relation.ParentTable;
+                DataTable child = relation.ChildTable;
+                if (!related.Contains(parent) || !related.Contains(child)) continue;
+                // 两个其它关联表之间的关系里，子表的行可能被父表的 Child(关系) 表达式依赖，必须整表导入。
+                // 当前表作为子表引用父表时只需要被引用到的父行，不在此保护范围内。
+                if (child != dataTable && parent != dataTable)
+                {
+                    protectedTables.Add(child);
+                }
+            }
+
+            // 当前表上的每个外键：记录新行引用到的父键值。同一父表可能有多个外键，任一命中即导入。
+            var referencedKeys = new Dictionary<DataTable, List<KeyValuePair<HashSet<string>, DataColumn[]>>>();
+            foreach (Constraint constraint in dataTable.Constraints)
+            {
+                var foreignKey = constraint as ForeignKeyConstraint;
+                if (foreignKey == null) continue;
+                DataTable parent;
+                try { parent = foreignKey.RelatedTable; }
+                catch (InvalidOperationException) { continue; }
+                if (parent == dataTable || !related.Contains(parent) || protectedTables.Contains(parent)) continue;
+
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (DataRow row in staged.Rows) keys.Add(BuildRowKey(row, foreignKey.Columns));
+                List<KeyValuePair<HashSet<string>, DataColumn[]>> filters;
+                if (!referencedKeys.TryGetValue(parent, out filters))
+                {
+                    filters = new List<KeyValuePair<HashSet<string>, DataColumn[]>>();
+                    referencedKeys.Add(parent, filters);
+                }
+                filters.Add(new KeyValuePair<HashSet<string>, DataColumn[]>(keys, foreignKey.RelatedColumns));
+            }
+
+            foreach (DataTable table in source.Tables)
+            {
+                if (table == dataTable || !related.Contains(table)) continue;
+                DataTable target = stagedSet.Tables[table.TableName, table.Namespace];
+                List<KeyValuePair<HashSet<string>, DataColumn[]>> filters;
+                if (!referencedKeys.TryGetValue(table, out filters))
+                {
+                    foreach (DataRow row in table.Rows) target.ImportRow(row);
+                    continue;
+                }
+                foreach (DataRow row in table.Rows)
+                {
+                    // 已删除行读不到当前值，也无法判断是否被引用；整行导入属于安全方向（多导不会造成误判）。
+                    if (row.RowState == DataRowState.Deleted || IsReferenced(row, filters))
+                    {
+                        target.ImportRow(row);
+                    }
+                }
+            }
+        }
+
+        private static bool IsReferenced(DataRow row, List<KeyValuePair<HashSet<string>, DataColumn[]>> filters)
+        {
+            foreach (KeyValuePair<HashSet<string>, DataColumn[]> filter in filters)
+            {
+                if (filter.Key.Contains(BuildRowKey(row, filter.Value))) return true;
+            }
+            return false;
+        }
+
+        private static string BuildRowKey(DataRow row, DataColumn[] columns)
+        {
+            var parts = new string[columns.Length];
+            for (int i = 0; i < columns.Length; i++)
+            {
+                object value = row[columns[i].Ordinal];
+                parts[i] = value == null || value == DBNull.Value ? "\u0000" : value.ToString();
+            }
+            return string.Join("\u0001", parts);
         }
 
         private static DataSet CloneConnectedSchema(DataSet source, HashSet<DataTable> related)
@@ -830,7 +989,13 @@ namespace UniversalUtilities
 
         /// <summary>取指定行对应的 <typeparamref name="T"/> 对象（UI 线程）。</summary>
         /// <param name="rowIndex">数据行索引（DataTable 数据顺序，不受显示排序影响）。</param>
-        /// <returns>该行最初加入控件时的对象实例。</returns>
+        /// <returns>该行最近一次通过 <see cref="ShowRows"/> / <see cref="AppendRow"/> / <see cref="InsertRow(int,T)"/>
+        /// / <see cref="SetRow"/> / <see cref="RefreshItem"/> 绑定的对象实例。</returns>
+        /// <remarks>
+        /// 单元格写入（<see cref="SetCell(int,int,object)"/> / <see cref="ApplyUpdates"/> / <see cref="PostUpdates"/>）
+        /// 只改界面数据，不会回写这个对象；宿主若只推送单元格值，本方法返回的对象仍是旧内容。
+        /// 需要同步时用 <see cref="RefreshItem"/> 换成本行当前对象，或用 <see cref="SetRow"/> 整行替换。
+        /// </remarks>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="rowIndex"/> 越界。</exception>
         /// <exception cref="InvalidOperationException">行映射未同步。</exception>
         public T GetItemAt(int rowIndex)
@@ -847,8 +1012,14 @@ namespace UniversalUtilities
         /// <summary>用一条数据覆盖指定行的全部单元格（行数不变；只改变化单元格请用 <see cref="SetCell(int,int,object)"/>）。</summary>
         /// <param name="rowIndex">数据行索引（DataTable 数据顺序，不受显示排序影响）。</param>
         /// <param name="item">新的行数据。</param>
+        /// <remarks>
+        /// 写入是原子的：任一列写入失败时，该行的单元格、行对象映射和行句柄都保持调用前的状态，不会留下写了一半的行。
+        /// 数据层的失败与 <see cref="SetCell(int,int,object)"/> 一样包装为 <see cref="ArgumentException"/>，
+        /// 原异常保存在 <see cref="Exception.InnerException"/>；宿主事件处理器抛出的异常原样抛出。
+        /// </remarks>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="rowIndex"/> 越界。</exception>
         /// <exception cref="InvalidOperationException">GetRowValues 返回值不合法，或行映射未同步。</exception>
+        /// <exception cref="ArgumentException">整行写入失败：存在只读列、值与列类型不兼容或违反约束。</exception>
         public void SetRow(int rowIndex, T item)
         {
             EnsureUiThread();
@@ -860,11 +1031,36 @@ namespace UniversalUtilities
 
             object[] values = GetRowValuesChecked(item, rowIndex);
             DataRow dataRow = dataTable.Rows[rowIndex];
+            // ItemArray 逐列写入，遇到只读列才抛异常：前面的列已作为建议值写入，行停在编辑态，
+            // 下一次 AcceptChanges 就会把这半行提交。写之前先检查只读列，失败时该行保持原样。
+            int readOnlyColumn = FindReadOnlyColumn();
+            if (readOnlyColumn >= 0)
+            {
+                throw new ArgumentException(
+                    "行 " + rowIndex + " 列 " + readOnlyColumn + " 为只读，整行替换未执行。",
+                    nameof(item),
+                    new ReadOnlyException("列 '" + dataTable.Columns[readOnlyColumn].ColumnName + "' 为只读。"));
+            }
+
             bool wasSelected = IsDataRowSelected(dataRow);
             mutatingRows = true;
             try
             {
-                dataRow.ItemArray = values;
+                try
+                {
+                    dataRow.ItemArray = values;
+                }
+                catch (Exception ex)
+                {
+                    // 类型不兼容和约束冲突由 ADO.NET 整体校验，不会留下半行；但宿主在 ColumnChanged 里抛异常
+                    // 会中断在逐列写入中途。统一回滚未提交的编辑，保证失败后该行与调用前一致。
+                    dataRow.CancelEdit();
+                    if (IsCellValueException(ex))
+                    {
+                        throw new ArgumentException("行 " + rowIndex + " 整行写入失败: " + ex.Message, nameof(item), ex);
+                    }
+                    throw;
+                }
                 rowItems[rowIndex] = item;
                 rowMap[dataRow] = item;
                 rowUpdateTargets[rowIndex].Active = false;
@@ -878,6 +1074,54 @@ namespace UniversalUtilities
             if (alarmColumnIndex >= 0)
             {
                 InvalidateDataRow(dataRow);
+            }
+        }
+
+        /// <summary>返回第一处只读列的索引；没有只读列时返回 -1。</summary>
+        private int FindReadOnlyColumn()
+        {
+            for (int i = 0; i < dataTable.Columns.Count; i++)
+            {
+                if (dataTable.Columns[i].ReadOnly) return i;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// 只替换指定行对应的 <typeparamref name="T"/> 对象，不写任何单元格、不使行句柄失效。
+        /// </summary>
+        /// <param name="rowIndex">数据行索引（DataTable 数据顺序，不受显示排序影响）。</param>
+        /// <param name="item">该行当前对应的对象。</param>
+        /// <remarks>
+        /// <see cref="SetCell(int,int,object)"/> / <see cref="ApplyUpdates"/> / <see cref="PostUpdates"/>
+        /// 只更新界面单元格，不会回写行对象（见 <see cref="GetItemAt"/> 的说明）。宿主在推送完单元格值之后，
+        /// 用本方法把映射对象换成最新实例；行本身不变，所以稳定行句柄、待应用的排队更新都不受影响。
+        /// 该行处于选中状态时会在映射更新后补发一次 <see cref="DataGridView.SelectionChanged"/>。
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="rowIndex"/> 越界。</exception>
+        /// <exception cref="InvalidOperationException">行映射未同步。</exception>
+        public void RefreshItem(int rowIndex, T item)
+        {
+            EnsureUiThread();
+            ValidateRowIndex(rowIndex);
+            if (rowIndex >= rowItems.Count)
+            {
+                throw new InvalidOperationException("行映射未同步；请通过本控件的行操作方法修改行集合。");
+            }
+
+            DataRow dataRow = dataTable.Rows[rowIndex];
+            bool wasSelected = IsDataRowSelected(dataRow);
+            mutatingRows = true;
+            try
+            {
+                rowItems[rowIndex] = item;
+                rowMap[dataRow] = item;
+                selectionChangePending |= wasSelected;
+            }
+            finally
+            {
+                // 行更新目标没有变化，已发布的快照仍然准确，不必再复制一份。
+                CompleteRowMutation(false);
             }
         }
 
@@ -1008,7 +1252,19 @@ namespace UniversalUtilities
 
         private void CompleteRowMutation()
         {
-            Volatile.Write(ref publishedRowTargets, rowUpdateTargets.ToArray());
+            CompleteRowMutation(true);
+        }
+
+        /// <summary>
+        /// 结束行操作。<paramref name="targetsChanged"/> 为假时（行更新目标没有变化）不重新发布快照：
+        /// 每次发布都要复制全部行目标，O(行数)，高频行操作下会放大分配。
+        /// </summary>
+        private void CompleteRowMutation(bool targetsChanged)
+        {
+            if (targetsChanged)
+            {
+                Volatile.Write(ref publishedRowTargets, rowUpdateTargets.ToArray());
+            }
             mutatingRows = false;
             if (selectionChangePending)
             {
@@ -1199,7 +1455,8 @@ namespace UniversalUtilities
             EnsureUiThread();
             ValidateRowIndex(rowIndex);
             ValidateColumnIndex(columnIndex);
-            if (!TrySetCellCore(rowIndex, columnIndex, value))
+            cellErrorDetailCount = 0;
+            if (!TrySetCellCore(rowIndex, columnIndex, value, false))
             {
                 throw new ArgumentException(LastCellUpdateError, nameof(value), lastCellUpdateException);
             }
@@ -1234,12 +1491,13 @@ namespace UniversalUtilities
         public bool TrySetCell(int rowIndex, int columnIndex, object value)
         {
             EnsureUiThread();
+            cellErrorDetailCount = 0;
             if (!IsValidCell(rowIndex, columnIndex))
             {
                 RecordCellError("单元格索引越界: 行 " + rowIndex + ", 列 " + columnIndex);
                 return false;
             }
-            return TrySetCellCore(rowIndex, columnIndex, value);
+            return TrySetCellCore(rowIndex, columnIndex, value, false);
         }
 
         /// <summary>
@@ -1277,16 +1535,21 @@ namespace UniversalUtilities
 
             int applied = 0;
             int failed = 0;
+            // 整批只校验一次外键配置：不受支持的配置按原有语义直接抛配置错误，不写任何单元格。
+            EnsureSupportedForeignKeys();
+            cellErrorDetailCount = 0;
             for (int i = 0; i < updates.Count; i++)
             {
                 CellUpdate update = updates[i];
-                if (!IsValidCell(update.RowIndex, update.ColumnIndex))
+                if (!IsValidCell(update.RowIndex, update.ColumnIndex, true))
                 {
-                    RecordCellError("单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex);
+                    RecordCellError(CanRecordCellErrorDetail()
+                        ? "单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex
+                        : null);
                     failed++;
                     continue;
                 }
-                if (TrySetCellCore(update.RowIndex, update.ColumnIndex, update.Value))
+                if (TrySetCellCore(update.RowIndex, update.ColumnIndex, update.Value, true))
                 {
                     applied++;
                 }
@@ -1313,7 +1576,7 @@ namespace UniversalUtilities
         /// </remarks>
         public void PostCellUpdate(CellUpdate update)
         {
-            EnqueueUpdate(update, Volatile.Read(ref publishedRowTargets));
+            EnqueueUpdate(update, Volatile.Read(ref publishedRowTargets), null);
         }
 
         /// <summary>稳定的行句柄；可传给后台线程。删除、替换或重建该行后句柄失效。</summary>
@@ -1337,32 +1600,35 @@ namespace UniversalUtilities
         {
             if (row == null) throw new ArgumentNullException(nameof(row));
             if (!ReferenceEquals(row.Owner, this)) throw new ArgumentException("行句柄属于其它控件。", nameof(row));
-            EnqueueUpdate(new PendingCellUpdate((RowUpdateTarget)row.Target, new CellUpdate(-1, columnIndex, value)));
+            EnqueueUpdate(new PendingCellUpdate((RowUpdateTarget)row.Target, new CellUpdate(-1, columnIndex, value), null));
         }
 
-        private void EnqueueUpdate(CellUpdate update, RowUpdateTarget[] targets)
+        private void EnqueueUpdate(CellUpdate update, RowUpdateTarget[] targets, PendingBatch batch)
         {
             RowUpdateTarget target = update.RowIndex >= 0 && update.RowIndex < targets.Length
                 ? targets[update.RowIndex] : null;
-            EnqueueUpdate(new PendingCellUpdate(target, update));
+            EnqueueUpdate(new PendingCellUpdate(target, update, batch));
         }
 
-        private void EnqueueUpdate(PendingCellUpdate update)
+        /// <summary>入队一条更新。</summary>
+        /// <returns>成功入队返回 <see langword="true"/>；控件已释放或队列已满返回 <see langword="false"/>（丢弃已记账）。</returns>
+        private bool EnqueueUpdate(PendingCellUpdate update)
         {
             if (disposed || Disposing)
             {
-                return;
+                return false;
             }
 
             if (Interlocked.Increment(ref pendingUpdateCount) > MaxPendingUpdates)
             {
                 Interlocked.Decrement(ref pendingUpdateCount);
                 Interlocked.Increment(ref droppedUpdateCount);
-                return;
+                return false;
             }
 
             pendingUpdates.Enqueue(update);
             ScheduleDrain();
+            return true;
         }
 
         /// <summary>
@@ -1379,7 +1645,90 @@ namespace UniversalUtilities
             RowUpdateTarget[] targets = Volatile.Read(ref publishedRowTargets);
             foreach (CellUpdate update in updates)
             {
-                EnqueueUpdate(update, targets);
+                EnqueueUpdate(update, targets, null);
+            }
+        }
+
+        /// <summary>
+        /// 线程安全的批量更新入口，整批处理完后在 UI 线程回调 <paramref name="completed"/>。
+        /// </summary>
+        /// <param name="updates">要应用的更新集合；为 <see langword="null"/> 时视为空批，仍会回调。</param>
+        /// <param name="completed">整批记账完成后在 UI 线程调用一次，参数是本批的应用/失败/丢弃条数。</param>
+        /// <remarks>
+        /// 回调时机是“本批每一条都已出队并记账”，不是“界面已重绘”。控件尚未创建句柄或已经释放时不会回调。
+        /// 批次内部按每批 <see cref="MaxDrainBatchSize"/> 条、<see cref="DrainTimeBudgetMs"/> 毫秒分批消费，
+        /// 所以回调可能晚于投递一段时间；需要即时反馈时请直接用 <see cref="ApplyUpdates"/>。
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="completed"/> 为 <see langword="null"/>。</exception>
+        public void PostUpdates(IEnumerable<CellUpdate> updates, Action<PostBatchResult> completed)
+        {
+            if (completed == null)
+            {
+                throw new ArgumentNullException(nameof(completed));
+            }
+
+            var batch = new PendingBatch(this, completed);
+            // 哨兵：保证空集合也会回调，并保证回调发生在整批条目都记账之后。
+            Interlocked.Increment(ref batch.Remaining);
+            try
+            {
+                if (updates != null)
+                {
+                    RowUpdateTarget[] targets = Volatile.Read(ref publishedRowTargets);
+                    foreach (CellUpdate update in updates)
+                    {
+                        Interlocked.Increment(ref batch.Remaining);
+                        RowUpdateTarget target = update.RowIndex >= 0 && update.RowIndex < targets.Length
+                            ? targets[update.RowIndex] : null;
+                        if (!EnqueueUpdate(new PendingCellUpdate(target, update, batch)))
+                        {
+                            CompleteBatchItem(batch, BatchOutcome.Dropped);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                CompleteBatchItem(batch, BatchOutcome.None);
+            }
+        }
+
+        private enum BatchOutcome { None, Applied, Failed, Dropped }
+
+        private static void CompleteBatchItem(PendingBatch batch, BatchOutcome outcome)
+        {
+            if (batch == null)
+            {
+                return;
+            }
+            switch (outcome)
+            {
+                case BatchOutcome.Applied: Interlocked.Increment(ref batch.Applied); break;
+                case BatchOutcome.Failed: Interlocked.Increment(ref batch.Failed); break;
+                case BatchOutcome.Dropped: Interlocked.Increment(ref batch.Dropped); break;
+            }
+            if (Interlocked.Decrement(ref batch.Remaining) == 0)
+            {
+                batch.Publish();
+            }
+        }
+
+        private void InvokeBatchCallback(PendingBatch batch, Action<PostBatchResult> callback)
+        {
+            if (disposed || Disposing || !IsHandleCreated)
+            {
+                return;
+            }
+            var result = new PostBatchResult(
+                Volatile.Read(ref batch.Applied), Volatile.Read(ref batch.Failed), Volatile.Read(ref batch.Dropped));
+            try
+            {
+                // 统一走 BeginInvoke：既保证在 UI 线程回调，也不让回调异常打断消费循环。
+                BeginInvoke(new Action(() => { if (!disposed) callback(result); }));
+            }
+            catch (InvalidOperationException)
+            {
+                // 句柄在检查与投递之间被销毁：按约定不再回调。
             }
         }
 
@@ -1433,16 +1782,146 @@ namespace UniversalUtilities
         }
 
         /// <summary>
+        /// 按一个或多个列设置排序（UI 线程）。多列按给定顺序生效，等价于 <c>Table.DefaultView.Sort</c> 的多列表达式，
+        /// 同时把列头排序箭头放到第一列上。
+        /// </summary>
+        /// <param name="sorts">按优先级排列的排序列；至少要有一列。</param>
+        /// <remarks>
+        /// 列头点击与本方法共用同一份排序状态：单击列头会重置为单列排序，Shift+单击追加为多列排序。
+        /// 宿主直接改 <c>Table.DefaultView.Sort</c> 或调用 <see cref="DataGridView.Sort(DataGridViewColumn, ListSortDirection)"/>
+        /// 之后，下一次列头点击会以当前表达式为准重新开始。
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="sorts"/> 为 <see langword="null"/>。</exception>
+        /// <exception cref="ArgumentException">没有排序列、列键不存在，或该列不允许排序。</exception>
+        public void SortBy(IReadOnlyList<SortDescriptor> sorts)
+        {
+            EnsureUiThread();
+            if (sorts == null)
+            {
+                throw new ArgumentNullException(nameof(sorts));
+            }
+            if (sorts.Count == 0)
+            {
+                throw new ArgumentException("至少需要一个排序列。", nameof(sorts));
+            }
+
+            var next = new List<SortColumn>(sorts.Count);
+            foreach (SortDescriptor sort in sorts)
+            {
+                DataGridViewColumn column = FindColumnByKey(sort.ColumnKey);
+                if (column == null)
+                {
+                    throw new ArgumentException("列键不存在: " + sort.ColumnKey, nameof(sorts));
+                }
+                if (column.SortMode == DataGridViewColumnSortMode.NotSortable)
+                {
+                    throw new ArgumentException("该列不允许排序: " + sort.ColumnKey, nameof(sorts));
+                }
+                next.Add(new SortColumn(column.Name, sort.Ascending));
+            }
+            sortColumns.Clear();
+            sortColumns.AddRange(next);
+            ApplySortColumns();
+        }
+
+        private void OnColumnHeaderMouseClickInternal(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (disposed || loadingLayout || e.RowIndex >= 0 || e.ColumnIndex < 0 || e.ColumnIndex >= Columns.Count)
+            {
+                return;
+            }
+            DataGridViewColumn column = Columns[e.ColumnIndex];
+            if (column.SortMode == DataGridViewColumnSortMode.NotSortable || !column.Visible)
+            {
+                return;
+            }
+            ApplyHeaderSort(column, (ModifierKeys & Keys.Shift) == Keys.Shift);
+        }
+
+        /// <summary>处理一次列头排序点击：<paramref name="append"/> 为真（Shift+单击）时把该列追加到现有排序之后。</summary>
+        private void ApplyHeaderSort(DataGridViewColumn column, bool append)
+        {
+            // 宿主或框架改过排序表达式时以当前表达式为准重新开始，避免把过期的列追加进去。
+            if (!string.Equals(dataTable.DefaultView.Sort, appliedSortExpression, StringComparison.Ordinal))
+            {
+                sortColumns.Clear();
+            }
+
+            int index = sortColumns.FindIndex(c => string.Equals(c.Key, column.Name, StringComparison.OrdinalIgnoreCase));
+            if (!append)
+            {
+                // 单击：只按这一列排序；它已经是唯一排序列时切换方向。
+                bool ascending = index == 0 && sortColumns.Count == 1 ? !sortColumns[0].Ascending : true;
+                sortColumns.Clear();
+                sortColumns.Add(new SortColumn(column.Name, ascending));
+            }
+            else if (index >= 0)
+            {
+                sortColumns[index] = new SortColumn(column.Name, !sortColumns[index].Ascending);
+            }
+            else
+            {
+                sortColumns.Add(new SortColumn(column.Name, true));
+            }
+            ApplySortColumns();
+        }
+
+        private void ApplySortColumns()
+        {
+            DataGridViewColumn primary = FindColumnByKey(sortColumns[0].Key);
+            // 先让框架更新列头排序箭头（它会把 DefaultView.Sort 覆盖成单列），再套用完整的多列表达式。
+            Sort(primary, sortColumns[0].Ascending ? ListSortDirection.Ascending : ListSortDirection.Descending);
+            if (sortColumns.Count == 1)
+            {
+                appliedSortExpression = dataTable.DefaultView.Sort;
+                return;
+            }
+
+            string expression = BuildSortExpression();
+            appliedSortExpression = expression;
+            if (!string.Equals(dataTable.DefaultView.Sort, expression, StringComparison.Ordinal))
+            {
+                dataTable.DefaultView.Sort = expression;
+                // 多列表达式在框架的 Sorted 之后才生效，这里补发一次，宿主读到的就是最终顺序。
+                OnSorted(EventArgs.Empty);
+            }
+        }
+
+        private string BuildSortExpression()
+        {
+            var parts = new string[sortColumns.Count];
+            for (int i = 0; i < sortColumns.Count; i++)
+            {
+                parts[i] = "[" + sortColumns[i].Key + "] " + (sortColumns[i].Ascending ? "ASC" : "DESC");
+            }
+            return string.Join(", ", parts);
+        }
+
+        private readonly struct SortColumn
+        {
+            public readonly string Key;
+            public readonly bool Ascending;
+
+            public SortColumn(string key, bool ascending)
+            {
+                Key = key;
+                Ascending = ascending;
+            }
+        }
+
+        /// <summary>
         /// 显示全部列并写回布局文件（未设置 <see cref="LayoutFile"/> 时只改界面）。
         /// </summary>
-        public void ShowAllColumns()
+        /// <returns>未设置布局文件或保存成功返回 <see langword="true"/>；保存失败返回 <see langword="false"/>（原因见 <see cref="LastLayoutError"/>）。</returns>
+        public bool ShowAllColumns()
         {
             EnsureUiThread();
             ShowAllColumnsCore();
-            if (!string.IsNullOrEmpty(LayoutFile))
+            if (string.IsNullOrEmpty(LayoutFile))
             {
-                SaveLayout();
+                return true;
             }
+            return SaveLayout();
         }
 
         /// <summary>
@@ -1567,7 +2046,9 @@ namespace UniversalUtilities
                 Columns = new List<LayoutColumnModel>(Columns.Count) };
             foreach (DataGridViewColumn column in GetColumnsInDisplayOrder())
                 model.Columns.Add(new LayoutColumnModel { Key = column.Name, Visible = column.Visible,
-                    Width = ToLogicalWidth(GetBaseWidth(column)) });
+                    Width = ToLogicalWidth(GetBaseWidth(column)),
+                    // 只有用户显式调过宽度的列才写这个字段，保持文件精简且向后兼容。
+                    UserSized = userSizedColumns.Contains(column.Name) ? true : (bool?)null });
             return model;
         }
 
@@ -1623,7 +2104,12 @@ namespace UniversalUtilities
                     if (widths != null)
                         foreach (LegacyColumnWidthEntry entry in widths)
                             if (entry != null && entry.ID >= 0 && entry.ID < Columns.Count && entry.Width > 0)
-                                byKey[Columns[entry.ID].Name].Width = ToLogicalWidth(Math.Max(Columns[entry.ID].MinimumWidth, Math.Min(entry.Width, 65535)));
+                            {
+                                LayoutColumnModel target = byKey[Columns[entry.ID].Name];
+                                target.Width = ToLogicalWidth(Math.Max(Columns[entry.ID].MinimumWidth, Math.Min(entry.Width, 65535)));
+                                // 旧版列宽是用户实际调出来的宽度：迁移后同样视为用户显式设置。
+                                target.UserSized = true;
+                            }
                 }
                 if (hasShown)
                 {
@@ -1732,11 +2218,15 @@ namespace UniversalUtilities
             ApplyFont(new Font(Font.Name, next, FontStyle.Regular, GraphicsUnit.Point));
         }
 
-        /// <summary>恢复默认字号（<see cref="DefaultFontSize"/>，常规字形），并同步刷新可见行高与行模板。</summary>
+        /// <summary>
+        /// 恢复默认字号（<see cref="DefaultFontSize"/>，常规字形），并同步刷新可见行高与行模板。
+        /// 只改字号：宿主设置的字体族保持不变。
+        /// </summary>
         public void ResetFontSize()
         {
             EnsureUiThread();
-            ApplyFont(new Font("微软雅黑", DefaultFontSize, FontStyle.Regular, GraphicsUnit.Point));
+            string family = Font != null && !string.IsNullOrEmpty(Font.Name) ? Font.Name : defaultFontFamily;
+            ApplyFont(new Font(family, DefaultFontSize, FontStyle.Regular, GraphicsUnit.Point));
         }
 
         /// <summary>按当前字体与 DPI 重新计算行模板与当前可见行；不可见行在滚动进入可见区时补齐。</summary>
@@ -1775,6 +2265,9 @@ namespace UniversalUtilities
         protected override void OnFontChanged(EventArgs e)
         {
             base.OnFontChanged(e);
+            // 字号变化后列头文字宽度会变：允许重新加宽此前被用户固定过的列。
+            userSizedColumns.Clear();
+            InvalidateRowHeightCache();
             UpdateRowHeights();
             AutoFitColumnHeaders();
             styleMetricsPending = false;
@@ -1785,6 +2278,8 @@ namespace UniversalUtilities
         protected override void OnDpiChangedAfterParent(EventArgs e)
         {
             base.OnDpiChangedAfterParent(e);
+            userSizedColumns.Clear();
+            InvalidateRowHeightCache();
             UpdateRowHeights();
             if (loadedLayout != null && !layoutWidthsChangedByUser && loadedLayout.Dpi > 0)
             {
@@ -1802,6 +2297,7 @@ namespace UniversalUtilities
         {
             base.OnHandleCreated(e);
             RestoreLockedColumnOrder();
+            InvalidateRowHeightCache();
             UpdateRowHeights();
             if (loadedLayout != null && !layoutWidthsChangedByUser && loadedLayout.Dpi > 0)
             {
@@ -1866,6 +2362,8 @@ namespace UniversalUtilities
                 PendingCellUpdate update;
                 while (pendingUpdates.TryDequeue(out update))
                 {
+                    // 释放时剩余条目按丢弃记账；回调本身不会再触发（控件已释放）。
+                    CompleteBatchItem(update.Batch, BatchOutcome.Dropped);
                 }
                 Interlocked.Exchange(ref pendingUpdateCount, 0);
                 conversionTable?.Dispose();
@@ -1951,13 +2449,30 @@ namespace UniversalUtilities
                 WrapMode = DataGridViewTriState.False
             };
 
-            var initialFont = new Font("微软雅黑", DefaultFontSize, FontStyle.Regular, GraphicsUnit.Point);
+            defaultFontFamily = ResolveDefaultFontFamily();
+            var initialFont = new Font(defaultFontFamily, DefaultFontSize, FontStyle.Regular, GraphicsUnit.Point);
             ownedFonts.Add(initialFont);
             appliedFont = initialFont;
             Font = initialFont;
             // 补齐默认样式的继承值，避免框架 getter 每次返回临时副本，
             // 导致宿主通过 DefaultCellStyle.Font/Padding 设置的值丢失。
             DefaultCellStyle = DefaultCellStyle;
+        }
+
+        /// <summary>首选“微软雅黑”；系统没有该字体时退回系统界面字体，避免 GDI+ 静默替换成不可预期的字形。</summary>
+        private static string ResolveDefaultFontFamily()
+        {
+            try
+            {
+                using (var family = new FontFamily("微软雅黑"))
+                {
+                    return family.Name;
+                }
+            }
+            catch (ArgumentException)
+            {
+                return SystemFonts.MessageBoxFont.Name;
+            }
         }
 
         private void CreateColumns()
@@ -1979,8 +2494,10 @@ namespace UniversalUtilities
                 column.HeaderText = string.IsNullOrWhiteSpace(definition.headerText)
                     ? definition.columnName
                     : definition.headerText;
+                // 可排序列用 Programmatic：表头点击由控件处理，才能在 Shift+点击时追加排序列，
+                // 而不是让框架把宿主设置的多列排序整条覆盖掉。
                 column.SortMode = definition.sortable
-                    ? DataGridViewColumnSortMode.Automatic
+                    ? DataGridViewColumnSortMode.Programmatic
                     : DataGridViewColumnSortMode.NotSortable;
                 column.ReadOnly = true;
                 column.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
@@ -1992,6 +2509,7 @@ namespace UniversalUtilities
                 int minimumWidth = ScaleWidth(logicalMinimum, LogicalDpi, currentDpi, 1);
                 int width = ScaleWidth(logicalWidth, LogicalDpi, currentDpi, minimumWidth);
                 column.MinimumWidth = Math.Min(minimumWidth, 65535);
+                appliedMinimumWidths[column.Name] = column.MinimumWidth;
                 column.Width = Math.Min(width, 65535);
                 SetBaseWidth(column, column.Width);
 
@@ -2065,14 +2583,24 @@ namespace UniversalUtilities
 
         private bool IsValidCell(int rowIndex, int columnIndex)
         {
-            EnsureRowMapping(rowIndex);
+            return IsValidCell(rowIndex, columnIndex, false);
+        }
+
+        private bool IsValidCell(int rowIndex, int columnIndex, bool foreignKeysChecked)
+        {
+            EnsureRowMapping(rowIndex, foreignKeysChecked);
             return rowIndex >= 0 && rowIndex < dataTable.Rows.Count
                 && columnIndex >= 0 && columnIndex < dataTable.Columns.Count;
         }
 
         private void EnsureRowMapping(int rowIndex)
         {
-            EnsureSupportedForeignKeys();
+            EnsureRowMapping(rowIndex, false);
+        }
+
+        private void EnsureRowMapping(int rowIndex, bool foreignKeysChecked)
+        {
+            if (!foreignKeysChecked) EnsureSupportedForeignKeys();
             if (!ReferenceEquals(DataSource, dataTable) || dataTable.Rows.Count != rowItems.Count
                 || rowUpdateTargets.Count != rowItems.Count || dataTable.Columns.Count != columnDefinitions.Length
                 || Columns.Count != columnDefinitions.Length
@@ -2110,22 +2638,26 @@ namespace UniversalUtilities
             }
         }
 
-        private bool TrySetCellCore(int rowIndex, int columnIndex, object value)
+        private bool TrySetCellCore(int rowIndex, int columnIndex, object value, bool foreignKeysChecked)
         {
-            return TrySetCellCore(dataTable.Rows[rowIndex], rowIndex, columnIndex, value);
+            return TrySetCellCore(dataTable.Rows[rowIndex], rowIndex, columnIndex, value, foreignKeysChecked);
         }
 
-        private bool TrySetCellCore(DataRow row, int rowIndex, int columnIndex, object value)
+        private bool TrySetCellCore(DataRow row, int rowIndex, int columnIndex, object value, bool foreignKeysChecked)
         {
             // 后台队列不经过 ValidateRowIndex；不支持的外键配置也须记失败，避免静默接受。
-            try { EnsureSupportedForeignKeys(); }
-            catch (InvalidOperationException ex) { RecordCellError(ex.Message, ex); return false; }
+            // 批量入口已在批次开始时校验过，避免每条更新重复枚举约束集合。
+            if (!foreignKeysChecked)
+            {
+                try { EnsureSupportedForeignKeys(); }
+                catch (InvalidOperationException ex) { RecordCellError(ex.Message, ex); return false; }
+            }
             try
             {
                 value = value ?? DBNull.Value;
                 value = NormalizeCellValue(columnIndex, value);
                 object oldValue = row[columnIndex];
-                if (object.Equals(oldValue, value))
+                if (CellValuesEqual(oldValue, value))
                 {
                     return true;
                 }
@@ -2142,10 +2674,35 @@ namespace UniversalUtilities
             }
             catch (Exception ex) when (IsCellValueException(ex))
             {
-                RecordCellError(
-                    "行 " + rowIndex + " 列 " + columnIndex + " 写入 " + DescribeValue(value) + " 失败: " + ex.Message, ex);
+                RecordCellError(CanRecordCellErrorDetail()
+                    ? "行 " + rowIndex + " 列 " + columnIndex + " 写入 " + DescribeValue(value) + " 失败: " + ex.Message
+                    : null, ex);
                 return false;
             }
+        }
+
+        /// <summary>
+        /// 判断两个已按列类型归一化的单元格值是否相等。byte[] 按内容比较：
+        /// <see cref="object.Equals(object,object)"/> 对数组只做引用比较，内容相同的两个数组会被当成变化而重复写入。
+        /// 其它数组类型（只可能出现在 object 列）沿用引用语义。
+        /// </summary>
+        private static bool CellValuesEqual(object oldValue, object newValue)
+        {
+            if (object.Equals(oldValue, newValue))
+            {
+                return true;
+            }
+            var oldBytes = oldValue as byte[];
+            var newBytes = newValue as byte[];
+            if (oldBytes == null || newBytes == null || oldBytes.Length != newBytes.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < oldBytes.Length; i++)
+            {
+                if (oldBytes[i] != newBytes[i]) return false;
+            }
+            return true;
         }
 
         private object NormalizeCellValue(int columnIndex, object value)
@@ -2213,9 +2770,26 @@ namespace UniversalUtilities
 
         private void RecordCellError(string message, Exception exception = null)
         {
-            LastCellUpdateError = message;
-            lastCellUpdateException = exception;
+            if (message != null)
+            {
+                LastCellUpdateError = message;
+                lastCellUpdateException = exception;
+            }
             Interlocked.Increment(ref failedCellUpdateCount);
+        }
+
+        /// <summary>
+        /// 批量写入路径用：每批只为前 <see cref="MaxCellErrorDetailsPerBatch"/> 条失败拼详细消息，
+        /// 超出后只计数，避免整批失败时产生大量字符串分配。计数由各入口在批次开始时清零。
+        /// </summary>
+        private bool CanRecordCellErrorDetail()
+        {
+            if (cellErrorDetailCount >= MaxCellErrorDetailsPerBatch)
+            {
+                return false;
+            }
+            cellErrorDetailCount++;
+            return true;
         }
 
         private void LogCellErrors(int failed)
@@ -2267,9 +2841,18 @@ namespace UniversalUtilities
             }
 
             int failed = 0;
+            bool completed = false;
+            PendingCellUpdate inFlight = default(PendingCellUpdate);
+            bool hasInFlight = false;
+            cellErrorDetailCount = 0;
             var watch = Stopwatch.StartNew();
             try
             {
+                // 整批只校验一次外键配置；不受支持的配置按条目记失败，计数语义与逐条校验一致。
+                string foreignKeyError = null;
+                try { EnsureSupportedForeignKeys(); }
+                catch (InvalidOperationException ex) { foreignKeyError = ex.Message; }
+
                 PendingCellUpdate pending;
                 int processed = 0;
                 while (processed < MaxDrainBatchSize && watch.ElapsedMilliseconds < DrainTimeBudgetMs
@@ -2277,33 +2860,67 @@ namespace UniversalUtilities
                 {
                     processed++;
                     Interlocked.Decrement(ref pendingUpdateCount);
+                    inFlight = pending;
+                    hasInFlight = true;
                     CellUpdate update = pending.Update;
+                    if (foreignKeyError != null)
+                    {
+                        RecordCellError(foreignKeyError);
+                        failed++;
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Failed);
+                        hasInFlight = false;
+                        continue;
+                    }
                     if (pending.Target == null || update.ColumnIndex < 0 || update.ColumnIndex >= dataTable.Columns.Count)
                     {
-                        RecordCellError("单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex);
+                        RecordCellError(CanRecordCellErrorDetail()
+                            ? "单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex
+                            : null);
                         failed++;
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Failed);
+                        hasInFlight = false;
                         continue;
                     }
                     if (!pending.Target.Active)
                     {
                         Interlocked.Increment(ref droppedUpdateCount);
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Dropped);
+                        hasInFlight = false;
                         continue;
                     }
                     if (pending.Target.Row.RowState == DataRowState.Detached || !ReferenceEquals(DataSource, dataTable))
                     {
-                        RecordCellError("目标行或数据绑定被外部修改，更新未应用。");
+                        RecordCellError(CanRecordCellErrorDetail()
+                            ? "目标行或数据绑定被外部修改，更新未应用。"
+                            : null);
                         failed++;
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Failed);
+                        hasInFlight = false;
                         continue;
                     }
-                    if (!TrySetCellCore(pending.Target.Row, update.RowIndex, update.ColumnIndex, update.Value))
+                    if (TrySetCellCore(pending.Target.Row, update.RowIndex, update.ColumnIndex, update.Value, true))
+                    {
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Applied);
+                    }
+                    else
                     {
                         failed++;
+                        CompleteBatchItem(pending.Batch, BatchOutcome.Failed);
                     }
+                    hasInFlight = false;
                 }
+                completed = true;
             }
             finally
             {
-                if (!disposed && IsHandleCreated && !pendingUpdates.IsEmpty)
+                if (!completed)
+                {
+                    // 宿主事件等非数据异常逃逸：不再重排定时器，避免同一批失败被无限重试。
+                    // 队列里剩余的更新会在下一次投递或句柄重建时继续消费。
+                    if (hasInFlight) CompleteBatchItem(inFlight.Batch, BatchOutcome.Failed);
+                    Interlocked.Exchange(ref drainScheduled, 0);
+                }
+                else if (!disposed && IsHandleCreated && !pendingUpdates.IsEmpty)
                 {
                     // BeginInvoke 会在同一轮 WinForms 消息中继续执行新回调。
                     // 后续批次通过定时器让出消息循环，允许输入和绘制先执行。
@@ -2337,10 +2954,34 @@ namespace UniversalUtilities
         {
             public readonly RowUpdateTarget Target;
             public readonly CellUpdate Update;
-            public PendingCellUpdate(RowUpdateTarget target, CellUpdate update)
+            public readonly PendingBatch Batch;
+            public PendingCellUpdate(RowUpdateTarget target, CellUpdate update, PendingBatch batch)
             {
                 Target = target;
                 Update = update;
+                Batch = batch;
+            }
+        }
+
+        /// <summary>一批带完成回调的更新；计数在 UI 线程或入队线程上用原子操作累加。</summary>
+        private sealed class PendingBatch
+        {
+            private readonly IndustrialDataGridView<T> owner;
+            private readonly Action<PostBatchResult> callback;
+            public int Remaining;
+            public int Applied;
+            public int Failed;
+            public int Dropped;
+
+            public PendingBatch(IndustrialDataGridView<T> owner, Action<PostBatchResult> callback)
+            {
+                this.owner = owner;
+                this.callback = callback;
+            }
+
+            public void Publish()
+            {
+                owner.InvokeBatchCallback(this, callback);
             }
         }
 
@@ -2355,13 +2996,23 @@ namespace UniversalUtilities
 
         private void ForceFirstColumnVisible()
         {
-            if (Columns.Count > 0) Columns[0].Visible = true;
-            foreach (DataGridViewColumn column in lockedColumns)
+            // 控件自己强制的可见性变化不算用户操作，不应触发去抖保存。
+            bool oldForcing = forcingColumnVisibility;
+            forcingColumnVisibility = true;
+            try
             {
-                if (!column.Visible)
+                if (Columns.Count > 0) Columns[0].Visible = true;
+                foreach (DataGridViewColumn column in lockedColumns)
                 {
-                    column.Visible = true;
+                    if (!column.Visible)
+                    {
+                        column.Visible = true;
+                    }
                 }
+            }
+            finally
+            {
+                forcingColumnVisibility = oldForcing;
             }
         }
 
@@ -2397,6 +3048,8 @@ namespace UniversalUtilities
         private void ApplyDefaults()
         {
             lockedColumnRestorePending = false;
+            // 重置回列定义：之前被用户固定过的宽度标记一并清除。
+            userSizedColumns.Clear();
             loadingLayout = true;
             try
             {
@@ -2433,7 +3086,7 @@ namespace UniversalUtilities
 
                 int minimum = ScaleWidth(logicalMinimum, LogicalDpi, dpi, 1);
                 int width = ScaleWidth(logicalWidth, LogicalDpi, dpi, minimum);
-                Columns[i].MinimumWidth = Math.Min(minimum, 65535);
+                ApplyMinimumWidth(Columns[i], dpi, true);
                 Columns[i].Width = Math.Min(width, 65535);
                 SetBaseWidth(Columns[i], Columns[i].Width);
                 Columns[i].Visible = true;
@@ -2469,7 +3122,7 @@ namespace UniversalUtilities
                     : (model.Dpi > 0 ? model.Dpi : currentDpi);
                 foreach (DataGridViewColumn column in Columns)
                 {
-                    column.MinimumWidth = GetColumnMinimumWidth(column.Name, currentDpi);
+                    ApplyMinimumWidth(column, currentDpi, false);
                     LayoutColumnModel layout;
                     if (layoutByKey.TryGetValue(column.Name, out layout))
                     {
@@ -2478,11 +3131,19 @@ namespace UniversalUtilities
                             column.Width = ScaleWidth(layout.Width, sourceDpi, currentDpi, column.MinimumWidth);
                         }
                         SetBaseWidth(column, column.Width);
-                        if (!widthsOnly) column.Visible = layout.Visible ?? true;
+                        if (!widthsOnly)
+                        {
+                            column.Visible = layout.Visible ?? true;
+                            SetUserSized(column.Name, layout.UserSized ?? false);
+                        }
                     }
                     else
                     {
-                        if (!widthsOnly) column.Visible = true;
+                        if (!widthsOnly)
+                        {
+                            column.Visible = true;
+                            SetUserSized(column.Name, false);
+                        }
                         int defaultWidth = GetDefaultColumnWidth(column.Name);
                         column.Width = defaultWidth;
                         SetBaseWidth(column, defaultWidth);
@@ -2527,7 +3188,9 @@ namespace UniversalUtilities
                 }
 
                 InitializeLockedColumns();
-                ApplyLockedColumnState();
+                // 锁定列固定为列定义顺序的前 N 列：布局文件只能调整未锁定列的相对顺序，
+                // 锁定列会被重新放回最左侧，避免外部文件改变“哪些列被锁定”。
+                ApplyLockedColumns();
                 AutoFitColumnHeaders();
             }
             finally
@@ -2537,6 +3200,34 @@ namespace UniversalUtilities
                 widthsDpi = loadedLayoutDpi;
                 layoutWidthsChangedByUser = false;
             }
+        }
+
+        private void SetUserSized(string columnName, bool userSized)
+        {
+            if (userSized)
+            {
+                userSizedColumns.Add(columnName);
+            }
+            else
+            {
+                userSizedColumns.Remove(columnName);
+            }
+        }
+
+        /// <summary>
+        /// 套用列定义里的最小宽度。宿主在运行期改过 <see cref="DataGridViewColumn.MinimumWidth"/> 时保留宿主的值
+        /// （<paramref name="force"/> 为真时强制回到列定义值，用于重置布局）。
+        /// </summary>
+        private void ApplyMinimumWidth(DataGridViewColumn column, int dpi, bool force)
+        {
+            int applied;
+            bool hostChanged = appliedMinimumWidths.TryGetValue(column.Name, out applied) && column.MinimumWidth != applied;
+            if (!force && hostChanged)
+            {
+                return;
+            }
+            column.MinimumWidth = GetColumnMinimumWidth(column.Name, dpi);
+            appliedMinimumWidths[column.Name] = column.MinimumWidth;
         }
 
         private void ReapplyLoadedLayoutIfDpiChanged()
@@ -2591,6 +3282,10 @@ namespace UniversalUtilities
         /// 按当前字体把每个列宽调整到至少能完整显示列头文字（不会小于用户/布局设置的基准宽度）。
         /// 字体变化时自动调用；列头文字运行期改变后也可手动调用。
         /// </summary>
+        /// <remarks>
+        /// 用户或宿主显式改过宽度的列（<see cref="DataGridViewColumn.Width"/> 赋值）不会被加宽，
+        /// 这样“把列拖到比列头文字窄”的选择不会被样式变化或加载布局撤销；字体或 DPI 变化时该标记清除，重新允许加宽。
+        /// </remarks>
         public void AutoFitColumnHeaders()
         {
             EnsureUiThread();
@@ -2605,6 +3300,10 @@ namespace UniversalUtilities
             {
                 foreach (DataGridViewColumn column in Columns)
                 {
+                    if (userSizedColumns.Contains(column.Name))
+                    {
+                        continue;
+                    }
                     int target = Math.Max(GetBaseWidth(column), MeasureHeaderWidth(column));
                     target = Math.Max(target, column.MinimumWidth);
                     target = Math.Min(target, 65535);
@@ -2623,10 +3322,18 @@ namespace UniversalUtilities
         private int MeasureHeaderWidth(DataGridViewColumn column)
         {
             string text = string.IsNullOrEmpty(column.HeaderText) ? column.Name : column.HeaderText;
-            Font font = column.HeaderCell.InheritedStyle.Font;
-            if (font == null)
+            DataGridViewCellStyle style = column.HeaderCell.InheritedStyle;
+            Font font = style.Font ?? Font;
+            Padding padding = style.Padding;
+            int dpi = DeviceDpi > 0 ? DeviceDpi : LogicalDpi;
+            bool sortable = column.SortMode != DataGridViewColumnSortMode.NotSortable;
+
+            HeaderWidthCacheEntry cached;
+            if (headerWidthCache.TryGetValue(column.Name, out cached)
+                && cached.Text == text && cached.Font == font && cached.Padding == padding
+                && cached.Sortable == sortable && cached.Dpi == dpi)
             {
-                font = Font;
+                return cached.Width;
             }
 
             Size size = TextRenderer.MeasureText(
@@ -2634,12 +3341,35 @@ namespace UniversalUtilities
                 font,
                 new Size(10000, 10000),
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            int padding = ScaleWidth(18, LogicalDpi, DeviceDpi, 1) + column.HeaderCell.InheritedStyle.Padding.Horizontal;
-            if (column.SortMode == DataGridViewColumnSortMode.Automatic)
+            int total = ScaleWidth(18, LogicalDpi, dpi, 1) + padding.Horizontal;
+            if (sortable)
             {
-                padding += ScaleWidth(18, LogicalDpi, DeviceDpi, 1);
+                total += ScaleWidth(18, LogicalDpi, dpi, 1);
             }
-            return Math.Min(65535, Math.Max(1, size.Width + padding));
+            int width = Math.Min(65535, Math.Max(1, size.Width + total));
+            headerWidthCache[column.Name] = new HeaderWidthCacheEntry(text, font, padding, sortable, dpi, width);
+            return width;
+        }
+
+        /// <summary>列头宽度测量缓存项：键是全部输入（文字、字体、内边距、是否可排序、DPI），输入不变就不必重新测量。</summary>
+        private readonly struct HeaderWidthCacheEntry
+        {
+            public readonly string Text;
+            public readonly Font Font;
+            public readonly Padding Padding;
+            public readonly bool Sortable;
+            public readonly int Dpi;
+            public readonly int Width;
+
+            public HeaderWidthCacheEntry(string text, Font font, Padding padding, bool sortable, int dpi, int width)
+            {
+                Text = text;
+                Font = font;
+                Padding = padding;
+                Sortable = sortable;
+                Dpi = dpi;
+                Width = width;
+            }
         }
 
         private int GetBaseWidth(DataGridViewColumn column)
@@ -2722,6 +3452,7 @@ namespace UniversalUtilities
                     int newMinimum = ScaleWidth(column.MinimumWidth, oldDpi, newDpi, 1);
                     int newBase = ScaleWidth(GetBaseWidth(column), oldDpi, newDpi, newMinimum);
                     column.MinimumWidth = newMinimum;
+                    appliedMinimumWidths[column.Name] = column.MinimumWidth;
                     SetBaseWidth(column, newBase);
                     column.Width = newBase;
                 }
@@ -2753,11 +3484,15 @@ namespace UniversalUtilities
                 return;
             }
 
-            List<DataGridViewColumn> ordered = GetColumnsInDisplayOrder();
-            int count = Math.Min(lockedColumnCount, ordered.Count);
-            for (int i = 0; i < count; i++)
+            // 锁定列固定为列定义顺序的前 N 列：显示顺序（含布局文件）不会改变“哪些列被锁定”。
+            int count = Math.Min(lockedColumnCount, Columns.Count);
+            for (int i = 0; i < columnDefinitions.Length && lockedColumns.Count < count; i++)
             {
-                lockedColumns.Add(ordered[i]);
+                DataGridViewColumn column = FindColumnByKey(columnDefinitions[i].columnName);
+                if (column != null)
+                {
+                    lockedColumns.Add(column);
+                }
             }
         }
 
@@ -2935,7 +3670,7 @@ namespace UniversalUtilities
 
         private void OnColumnStateChangedInternal(object sender, DataGridViewColumnStateChangedEventArgs e)
         {
-            if (disposed || loadingLayout || enforcingLockedColumns)
+            if (disposed || loadingLayout || enforcingLockedColumns || forcingColumnVisibility)
             {
                 return;
             }
@@ -2943,6 +3678,11 @@ namespace UniversalUtilities
                 == 0)
             {
                 return;
+            }
+            if ((e.StateChanged & DataGridViewElementStates.Visible) != 0)
+            {
+                // 可见列集合变化会改变行高模板。
+                InvalidateRowHeightCache();
             }
 
             bool locked = false;
@@ -3017,6 +3757,8 @@ namespace UniversalUtilities
             }
 
             SetBaseWidth(e.Column, e.Column.Width);
+            // 用户或宿主显式改过宽度：之后不再自动加宽到列头文字宽度（字体或 DPI 变化时重新允许）。
+            userSizedColumns.Add(e.Column.Name);
             ScheduleLayoutSave();
         }
 
@@ -3070,23 +3812,34 @@ namespace UniversalUtilities
         private int ComputeRowHeight()
         {
             int dpi = DeviceDpi > 0 ? DeviceDpi : 96;
-            int height = 0;
-            var fontHeights = new Dictionary<Font, int>();
-            foreach (DataGridViewColumn column in Columns)
-                if (column.Visible)
-                    for (int parity = 0; parity < 2; parity++)
-                    {
-                        // 字体和 Padding 各自按继承顺序合并，不依赖“列是否自定义字体”。
-                        Font font = DefaultCellStyle.Font ?? Font;
-                        Padding padding = DefaultCellStyle.Padding;
-                        ApplyHeightStyle(column.DefaultCellStyle, ref font, ref padding);
-                        ApplyHeightStyle(RowsDefaultCellStyle, ref font, ref padding);
-                        if (parity == 1) ApplyHeightStyle(AlternatingRowsDefaultCellStyle, ref font, ref padding);
-                        ApplyHeightStyle(RowTemplate.DefaultCellStyle, ref font, ref padding);
-                        height = Math.Max(height, MeasureFontHeight(font, dpi, fontHeights) + padding.Vertical);
-                    }
-            if (height == 0) height = (int)Math.Ceiling(Font.GetHeight(dpi));
-            return Math.Max(RowTemplate.MinimumHeight, height + ScaleWidth(RowHeightPadding, LogicalDpi, dpi, 1));
+            if (cachedRowHeightBase < 0)
+            {
+                int height = 0;
+                var fontHeights = new Dictionary<Font, int>();
+                foreach (DataGridViewColumn column in Columns)
+                    if (column.Visible)
+                        for (int parity = 0; parity < 2; parity++)
+                        {
+                            // 字体和 Padding 各自按继承顺序合并，不依赖“列是否自定义字体”。
+                            Font font = DefaultCellStyle.Font ?? Font;
+                            Padding padding = DefaultCellStyle.Padding;
+                            ApplyHeightStyle(column.DefaultCellStyle, ref font, ref padding);
+                            ApplyHeightStyle(RowsDefaultCellStyle, ref font, ref padding);
+                            if (parity == 1) ApplyHeightStyle(AlternatingRowsDefaultCellStyle, ref font, ref padding);
+                            ApplyHeightStyle(RowTemplate.DefaultCellStyle, ref font, ref padding);
+                            height = Math.Max(height, MeasureFontHeight(font, dpi, fontHeights) + padding.Vertical);
+                        }
+                if (height == 0) height = (int)Math.Ceiling(Font.GetHeight(dpi));
+                cachedRowHeightBase = height;
+            }
+            // 行模板的 MinimumHeight 由宿主随时可改，不进缓存。
+            return Math.Max(RowTemplate.MinimumHeight, cachedRowHeightBase + ScaleWidth(RowHeightPadding, LogicalDpi, dpi, 1));
+        }
+
+        /// <summary>行高模板只依赖字体、单元格样式、可见列集合和 DPI；这些变化时让缓存失效。</summary>
+        private void InvalidateRowHeightCache()
+        {
+            cachedRowHeightBase = -1;
         }
 
         private static void ApplyHeightStyle(DataGridViewCellStyle style, ref Font font, ref Padding padding)
@@ -3120,19 +3873,22 @@ namespace UniversalUtilities
         private int ComputeHeaderHeight()
         {
             int dpi = DeviceDpi > 0 ? DeviceDpi : 96;
-            int height = (int)Math.Ceiling((ColumnHeadersDefaultCellStyle.Font ?? Font).GetHeight(dpi))
+            var fontHeights = new Dictionary<Font, int>();
+            int height = MeasureFontHeight(ColumnHeadersDefaultCellStyle.Font ?? Font, dpi, fontHeights)
                 + ColumnHeadersDefaultCellStyle.Padding.Vertical;
             foreach (DataGridViewColumn column in Columns)
                 if (column.Visible)
                 {
                     DataGridViewCellStyle style = column.HeaderCell.InheritedStyle;
-                    height = Math.Max(height, (int)Math.Ceiling((style.Font ?? Font).GetHeight(dpi)) + style.Padding.Vertical);
+                    height = Math.Max(height, MeasureFontHeight(style.Font ?? Font, dpi, fontHeights) + style.Padding.Vertical);
                 }
             return Math.Max(4, height + ScaleWidth(HeaderHeightPadding, LogicalDpi, dpi, 1));
         }
 
         private void ScheduleStyleMetrics()
         {
+            // 样式变化会影响行高模板，先让缓存失效（即使本次因无句柄而不再排程）。
+            InvalidateRowHeightCache();
             // 同一轮多处样式调整只测量一次，避免在框架样式事件中重入布局。
             if (disposed || !IsHandleCreated || styleMetricsPending || updatingStyleMetrics) return;
             styleMetricsPending = true;
@@ -3337,6 +4093,10 @@ namespace UniversalUtilities
 
             [JsonProperty("width")]
             public int Width { get; set; }
+
+            /// <summary>该列宽度是否由用户/宿主显式设置；为真时加载后不再自动加宽到列头文字宽度。</summary>
+            [JsonProperty("userSized", NullValueHandling = NullValueHandling.Ignore)]
+            public bool? UserSized { get; set; }
         }
 
         private sealed class LegacyColumnWidthEntry
@@ -3373,6 +4133,47 @@ namespace UniversalUtilities
 
         /// <summary>新值。</summary>
         public object Value { get; }
+    }
+
+    /// <summary>排序描述：列键 + 方向。</summary>
+    public readonly struct SortDescriptor
+    {
+        /// <summary>创建一个排序描述。</summary>
+        /// <param name="columnKey">列键（<see cref="ColumnStruct.columnName"/>）。</param>
+        /// <param name="ascending">升序为 <see langword="true"/>。</param>
+        public SortDescriptor(string columnKey, bool ascending)
+        {
+            ColumnKey = columnKey;
+            Ascending = ascending;
+        }
+
+        /// <summary>列键。</summary>
+        public string ColumnKey { get; }
+
+        /// <summary>是否升序。</summary>
+        public bool Ascending { get; }
+    }
+
+    /// <summary>
+    /// 一批 <see cref="IndustrialDataGridView{T}.PostUpdates(IEnumerable{CellUpdate}, Action{PostBatchResult})"/> 的处理结果。
+    /// </summary>
+    public readonly struct PostBatchResult
+    {
+        internal PostBatchResult(int applied, int failed, int dropped)
+        {
+            Applied = applied;
+            Failed = failed;
+            Dropped = dropped;
+        }
+
+        /// <summary>成功写入的单元格数（含与原值相同、未实际写表的更新）。</summary>
+        public int Applied { get; }
+
+        /// <summary>因越界、类型转换、只读列或约束而失败的单元格数。</summary>
+        public int Failed { get; }
+
+        /// <summary>因队列已满或目标行已删除/替换/重建而丢弃的单元格数。</summary>
+        public int Dropped { get; }
     }
 }
 

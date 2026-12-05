@@ -11,9 +11,17 @@
     <LangVersion>7.3</LangVersion>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
+    <!-- 本目录不再保留源码副本：只编译下面链接进来的共享文件，新增源码请加到根目录 src/。 -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\IndustrialDataGridView\IndustrialDataGridView.csproj" />
+  </ItemGroup>
+  <!-- 演示源码与根目录 .NET Framework 版共用；Program.cs 里的初始化差异用 #if 处理。 -->
+  <ItemGroup>
+    <Compile Include="..\..\..\src\IndustrialDataGridView.Demo\DemoGrid.cs" Link="DemoGrid.cs" />
+    <Compile Include="..\..\..\src\IndustrialDataGridView.Demo\MainForm.cs" Link="MainForm.cs" />
+    <Compile Include="..\..\..\src\IndustrialDataGridView.Demo\Program.cs" Link="Program.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
