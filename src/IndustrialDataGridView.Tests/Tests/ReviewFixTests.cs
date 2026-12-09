@@ -479,15 +479,16 @@ namespace UniversalUtilities.Tests
         {
             TestHelpers.RunSta(() => { using (var grid = new Grid()) {
                 grid.ShowRows(new[] { Row("A") });
-                var field = typeof(IndustrialDataGridView<object[]>).GetField("publishedRowTargets",
+                // 快照改为版本号惰性发布：投递解析时才按需复制。这里显式取一次快照来比较引用。
+                var snapshot = typeof(IndustrialDataGridView<object[]>).GetMethod("GetRowTargetsSnapshot",
                     BindingFlags.Instance | BindingFlags.NonPublic);
-                object before = field.GetValue(grid);
+                object before = snapshot.Invoke(grid, null);
 
                 grid.RefreshItem(0, Row("A2"));
-                Assert.AreSame(before, field.GetValue(grid), "行更新目标没有变化时不应复制快照");
+                Assert.AreSame(before, snapshot.Invoke(grid, null), "行更新目标没有变化时不应复制快照");
 
                 grid.SetRow(0, Row("A3"));
-                Assert.AreNotSame(before, field.GetValue(grid), "整行替换使旧句柄失效，必须发布新快照");
+                Assert.AreNotSame(before, snapshot.Invoke(grid, null), "整行替换使旧句柄失效，必须发布新快照");
             }});
         }
     }

@@ -141,6 +141,9 @@ namespace UniversalUtilities
         private bool forcingColumnVisibility;
         private bool autoFittingWidths;
         private int cachedRowHeightBase = -1;
+        private int cachedHeaderHeight = -1;
+        private readonly Stopwatch drainWatch = new Stopwatch();
+        private readonly Action drainPendingAction;
         private int cellErrorDetailCount;
         private string appliedSortExpression;
         private string alarmColumnKey;
@@ -160,6 +163,17 @@ namespace UniversalUtilities
         private string lastLayoutError;
         private LayoutFileModel loadedLayout;
         private int loadedLayoutDpi;
+        // 行目标快照改为版本号惰性发布：行操作只递增版本，首次投递时才在锁内复制，
+        // 避免高频增删/整行替换每次都做 O(行数) 的 ToArray。锁只保护列表结构与复制，绝不跨宿主事件持有。
+        private readonly object targetsLock = new object();
+        private long targetVersion;
+        private long publishedVersion;
+        // 报警失效批处理：一批单元格写入收集脏行，批末对可见区做一趟扫描统一失效。
+        private HashSet<DataRow> pendingAlarmRows;
+        private int alarmBatchDepth;
+        // 报警绘制缓存：同一轮绘制内每行只判定一次 IsAlarmValue，其余单元格查缓存。
+        private readonly Dictionary<int, bool> alarmPaintCache = new Dictionary<int, bool>();
+        private bool paintingAlarmCycle;
 
         /// <summary>
         /// 构造函数：按列定义建立 DataTable 与显示列，设置外观、双缓冲、字号与行高。
@@ -220,6 +234,7 @@ namespace UniversalUtilities
             columnWidthSaveTimer.Tick += ColumnWidthSaveTimerTick;
             drainTimer.Interval = 1;
             drainTimer.Tick += delegate { drainTimer.Stop(); DrainPending(); };
+            drainPendingAction = DrainPending;
             ColumnWidthChanged += OnColumnWidthChangedInternal;
             CellFormatting += OnCellFormattingInternal;
             ColumnDisplayIndexChanged += OnColumnDisplayIndexChangedInternal;
@@ -582,6 +597,7 @@ namespace UniversalUtilities
 
             SuspendLayout();
             mutatingRows = true;
+            PublishRowTargets();
             try
             {
                 DataSource = null;
@@ -599,7 +615,7 @@ namespace UniversalUtilities
                             DataRow dataRow = dataTable.Rows.Add(valuesList[i]);
                             rowMap[dataRow] = items[i];
                             rowItems.Add(items[i]);
-                            rowUpdateTargets.Add(new RowUpdateTarget(dataRow));
+                            lock (targetsLock) { rowUpdateTargets.Add(new RowUpdateTarget(dataRow)); }
                         }
                         rowMappingNeedsValidation = false;
                     }
@@ -894,7 +910,7 @@ namespace UniversalUtilities
                 DataRow dataRow = dataTable.Rows.Add(values);
                 rowItems.Add(item);
                 rowMap[dataRow] = item;
-                rowUpdateTargets.Add(new RowUpdateTarget(dataRow));
+                lock (targetsLock) { rowUpdateTargets.Add(new RowUpdateTarget(dataRow)); }
             }
             finally
             {
@@ -931,7 +947,7 @@ namespace UniversalUtilities
                 dataTable.Rows.InsertAt(dataRow, rowIndex);
                 rowItems.Insert(rowIndex, item);
                 rowMap[dataRow] = item;
-                rowUpdateTargets.Insert(rowIndex, new RowUpdateTarget(dataRow));
+                lock (targetsLock) { rowUpdateTargets.Insert(rowIndex, new RowUpdateTarget(dataRow)); }
             }
             finally
             {
@@ -961,7 +977,7 @@ namespace UniversalUtilities
                 rowItems.RemoveAt(rowIndex);
                 rowMap.Remove(dataRow);
                 rowUpdateTargets[rowIndex].Active = false;
-                rowUpdateTargets.RemoveAt(rowIndex);
+                lock (targetsLock) { rowUpdateTargets.RemoveAt(rowIndex); }
             }
             finally
             {
@@ -1064,7 +1080,7 @@ namespace UniversalUtilities
                 rowItems[rowIndex] = item;
                 rowMap[dataRow] = item;
                 rowUpdateTargets[rowIndex].Active = false;
-                rowUpdateTargets[rowIndex] = new RowUpdateTarget(dataRow);
+                lock (targetsLock) { rowUpdateTargets[rowIndex] = new RowUpdateTarget(dataRow); }
                 selectionChangePending |= wasSelected;
             }
             finally
@@ -1213,6 +1229,7 @@ namespace UniversalUtilities
 
             SuspendLayout();
             mutatingRows = true;
+            PublishRowTargets();
             try
             {
                 DataSource = null;
@@ -1263,13 +1280,80 @@ namespace UniversalUtilities
         {
             if (targetsChanged)
             {
-                Volatile.Write(ref publishedRowTargets, rowUpdateTargets.ToArray());
+                // 只递增版本，不立即复制；下一次投递在 GetRowTargetsSnapshot 中按需发布。
+                Volatile.Write(ref targetVersion, targetVersion + 1);
             }
             mutatingRows = false;
             if (selectionChangePending)
             {
                 selectionChangePending = false;
                 OnSelectionChanged(EventArgs.Empty);
+            }
+        }
+
+        /// <summary>取当前行目标快照供投递解析。版本一致时走无锁快路径；落后时在锁内复制发布。</summary>
+        private RowUpdateTarget[] GetRowTargetsSnapshot()
+        {
+            RowUpdateTarget[] targets = Volatile.Read(ref publishedRowTargets);
+            if (Volatile.Read(ref publishedVersion) == Volatile.Read(ref targetVersion))
+            {
+                return targets;
+            }
+            lock (targetsLock)
+            {
+                if (Volatile.Read(ref publishedVersion) != Volatile.Read(ref targetVersion))
+                {
+                    targets = rowUpdateTargets.ToArray();
+                    Volatile.Write(ref publishedRowTargets, targets);
+                    Volatile.Write(ref publishedVersion, Volatile.Read(ref targetVersion));
+                }
+                else
+                {
+                    targets = Volatile.Read(ref publishedRowTargets);
+                }
+                return targets;
+            }
+        }
+
+        /// <summary>立即发布当前列表快照并同步版本（全量重建开始前/释放时用，保证重建期间投递仍解析旧目标）。</summary>
+        private void PublishRowTargets()
+        {
+            lock (targetsLock)
+            {
+                Volatile.Write(ref publishedRowTargets, rowUpdateTargets.ToArray());
+                Volatile.Write(ref publishedVersion, Volatile.Read(ref targetVersion));
+            }
+        }
+
+        private void BeginAlarmBatch()
+        {
+            alarmBatchDepth++;
+        }
+
+        private void EndAlarmBatch()
+        {
+            if (--alarmBatchDepth > 0)
+            {
+                return;
+            }
+            HashSet<DataRow> rows = pendingAlarmRows;
+            pendingAlarmRows = null;
+            if (rows == null || rows.Count == 0)
+            {
+                return;
+            }
+            int first, count;
+            if (!TryGetVisibleRowRange(out first, out count))
+            {
+                return;
+            }
+            for (int i = first; i < first + count; i++)
+            {
+                DataRowView view = Rows[i].DataBoundItem as DataRowView;
+                if (view != null && rows.Contains(view.Row))
+                {
+                    InvalidateRow(i);
+                }
             }
         }
 
@@ -1287,8 +1371,15 @@ namespace UniversalUtilities
         {
             int first, count;
             if (!TryGetVisibleRowRange(out first, out count)) return;
+            // 无排序/过滤时显示索引==数据索引，O(1) 直接定位，避免逐条报警写入扫描可见区。
+            if (dataTable.DefaultView.Sort.Length == 0 && dataTable.DefaultView.RowFilter.Length == 0)
+            {
+                int dataIndex = dataTable.Rows.IndexOf(dataRow);
+                if (dataIndex >= first && dataIndex < first + count) InvalidateRow(dataIndex);
+                return;
+            }
             for (int i = first; i < first + count; i++)
-                if ((Rows[i].DataBoundItem as DataRowView)?.Row == dataRow) InvalidateRow(i);
+                if ((Rows[i].DataBoundItem as DataRowView)?.Row == dataRow) { InvalidateRow(i); break; }
         }
 
         private void InvalidateRowUpdateTargets()
@@ -1297,7 +1388,7 @@ namespace UniversalUtilities
             {
                 target.Active = false;
             }
-            rowUpdateTargets.Clear();
+            lock (targetsLock) { rowUpdateTargets.Clear(); }
         }
 
         /// <summary>
@@ -1323,6 +1414,17 @@ namespace UniversalUtilities
             {
                 return null;
             }
+            // 列集合顺序与定义顺序一致（固定列契约），用键字典直达 O(1)，避免布局循环里的 O(列数²) 扫描。
+            int index;
+            if (columnIndexByKey.TryGetValue(columnKey, out index) && index < Columns.Count)
+            {
+                DataGridViewColumn byIndex = Columns[index];
+                if (string.Equals(byIndex.Name, columnKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return byIndex;
+                }
+            }
+            // 列集合被外部修改（违反固定列契约）时回退线性扫描，保持原语义。
             foreach (DataGridViewColumn column in Columns)
             {
                 if (string.Equals(column.Name, columnKey, StringComparison.OrdinalIgnoreCase))
@@ -1538,25 +1640,33 @@ namespace UniversalUtilities
             // 整批只校验一次外键配置：不受支持的配置按原有语义直接抛配置错误，不写任何单元格。
             EnsureSupportedForeignKeys();
             cellErrorDetailCount = 0;
-            for (int i = 0; i < updates.Count; i++)
+            BeginAlarmBatch();
+            try
             {
-                CellUpdate update = updates[i];
-                if (!IsValidCell(update.RowIndex, update.ColumnIndex, true))
+                for (int i = 0; i < updates.Count; i++)
                 {
-                    RecordCellError(CanRecordCellErrorDetail()
-                        ? "单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex
-                        : null);
-                    failed++;
-                    continue;
+                    CellUpdate update = updates[i];
+                    if (!IsValidCell(update.RowIndex, update.ColumnIndex, true))
+                    {
+                        RecordCellError(CanRecordCellErrorDetail()
+                            ? "单元格索引越界: 行 " + update.RowIndex + ", 列 " + update.ColumnIndex
+                            : null);
+                        failed++;
+                        continue;
+                    }
+                    if (TrySetCellCore(update.RowIndex, update.ColumnIndex, update.Value, true))
+                    {
+                        applied++;
+                    }
+                    else
+                    {
+                        failed++;
+                    }
                 }
-                if (TrySetCellCore(update.RowIndex, update.ColumnIndex, update.Value, true))
-                {
-                    applied++;
-                }
-                else
-                {
-                    failed++;
-                }
+            }
+            finally
+            {
+                EndAlarmBatch();
             }
 
             if (failed > 0)
@@ -1576,7 +1686,7 @@ namespace UniversalUtilities
         /// </remarks>
         public void PostCellUpdate(CellUpdate update)
         {
-            EnqueueUpdate(update, Volatile.Read(ref publishedRowTargets), null);
+            EnqueueUpdate(update, GetRowTargetsSnapshot(), null);
         }
 
         /// <summary>稳定的行句柄；可传给后台线程。删除、替换或重建该行后句柄失效。</summary>
@@ -1614,6 +1724,12 @@ namespace UniversalUtilities
         /// <returns>成功入队返回 <see langword="true"/>；控件已释放或队列已满返回 <see langword="false"/>（丢弃已记账）。</returns>
         private bool EnqueueUpdate(PendingCellUpdate update)
         {
+            return EnqueueUpdate(update, true);
+        }
+
+        /// <summary>入队一条更新；<paramref name="scheduleDrain"/> 为假时由调用方在整批入队后统一调度一次。</summary>
+        private bool EnqueueUpdate(PendingCellUpdate update, bool scheduleDrain)
+        {
             if (disposed || Disposing)
             {
                 return false;
@@ -1627,7 +1743,7 @@ namespace UniversalUtilities
             }
 
             pendingUpdates.Enqueue(update);
-            ScheduleDrain();
+            if (scheduleDrain) ScheduleDrain();
             return true;
         }
 
@@ -1642,11 +1758,14 @@ namespace UniversalUtilities
                 return;
             }
 
-            RowUpdateTarget[] targets = Volatile.Read(ref publishedRowTargets);
+            RowUpdateTarget[] targets = GetRowTargetsSnapshot();
             foreach (CellUpdate update in updates)
             {
-                EnqueueUpdate(update, targets, null);
+                RowUpdateTarget target = update.RowIndex >= 0 && update.RowIndex < targets.Length
+                    ? targets[update.RowIndex] : null;
+                EnqueueUpdate(new PendingCellUpdate(target, update, null), false);
             }
+            ScheduleDrain();
         }
 
         /// <summary>
@@ -1674,17 +1793,18 @@ namespace UniversalUtilities
             {
                 if (updates != null)
                 {
-                    RowUpdateTarget[] targets = Volatile.Read(ref publishedRowTargets);
+                    RowUpdateTarget[] targets = GetRowTargetsSnapshot();
                     foreach (CellUpdate update in updates)
                     {
                         Interlocked.Increment(ref batch.Remaining);
                         RowUpdateTarget target = update.RowIndex >= 0 && update.RowIndex < targets.Length
                             ? targets[update.RowIndex] : null;
-                        if (!EnqueueUpdate(new PendingCellUpdate(target, update, batch)))
+                        if (!EnqueueUpdate(new PendingCellUpdate(target, update, batch), false))
                         {
                             CompleteBatchItem(batch, BatchOutcome.Dropped);
                         }
                     }
+                    ScheduleDrain();
                 }
             }
             finally
@@ -2358,7 +2478,11 @@ namespace UniversalUtilities
                 }
 
                 InvalidateRowUpdateTargets();
-                Volatile.Write(ref publishedRowTargets, new RowUpdateTarget[0]);
+                lock (targetsLock)
+                {
+                    Volatile.Write(ref publishedRowTargets, new RowUpdateTarget[0]);
+                    Volatile.Write(ref publishedVersion, Volatile.Read(ref targetVersion));
+                }
                 PendingCellUpdate update;
                 while (pendingUpdates.TryDequeue(out update))
                 {
@@ -2667,7 +2791,15 @@ namespace UniversalUtilities
                     object newAlarmValue = row[columnIndex];
                     if (!AlarmValuesEqual(oldValue, newAlarmValue))
                     {
-                        InvalidateDataRow(row);
+                        if (alarmBatchDepth > 0)
+                        {
+                            if (pendingAlarmRows == null) pendingAlarmRows = new HashSet<DataRow>();
+                            pendingAlarmRows.Add(row);
+                        }
+                        else
+                        {
+                            InvalidateDataRow(row);
+                        }
                     }
                 }
                 return true;
@@ -2709,6 +2841,20 @@ namespace UniversalUtilities
         {
             DataColumn column = dataTable.Columns[columnIndex];
             if (value == DBNull.Value || (column.DataType.IsInstanceOfType(value) && column.DataType != typeof(DateTime))) return value;
+            // DateTimeMode=Unspecified 存储只剥掉 Kind（ticks 不变），结果恒等于 new DateTime(ticks)；
+            // 跳过临时行“写入→读回→重置”三次 DataRow 操作。等值比较忽略 Kind，实际写入仍按列语义归一。
+            if (column.DataType == typeof(DateTime) && column.DateTimeMode == DataSetDateTime.Unspecified && value is DateTime)
+            {
+                return new DateTime(((DateTime)value).Ticks);
+            }
+            // 数值→数值：Convert.ChangeType 与 ADO.NET 列转换的值逐类型验证完全一致，仅溢出时
+            // 异常类型不同（ADO.NET 抛 ArgumentException）；溢出时回退临时行保留原异常语义。
+            Type valueType = value.GetType();
+            if (IsNumericType(column.DataType) && IsNumericType(valueType) && !valueType.IsEnum)
+            {
+                try { return Convert.ChangeType(value, column.DataType); }
+                catch (OverflowException) { }
+            }
             // 使用未绑定、无约束的 DataColumn 转换，保持字符串、日期、Guid、TimeSpan、
             // SQL 类型等与 DataTable 完全相同的规则；不向实际绑定表发送试写通知。
             if (conversionTable != null && column.DataType == typeof(DateTime)
@@ -2726,9 +2872,11 @@ namespace UniversalUtilities
                 }
                 conversionRow = conversionTable.NewRow();
             }
-            conversionTable.Locale = dataTable.Locale;
-            try { conversionRow[columnIndex] = value; return conversionRow[columnIndex]; }
-            finally { conversionRow[columnIndex] = DBNull.Value; }
+            // Locale 仅在变化时赋值，避免每次转换都重设区域设置。
+            if (!ReferenceEquals(conversionTable.Locale, dataTable.Locale)) conversionTable.Locale = dataTable.Locale;
+            // 写入后立即读回即所需转换值；下次调用会覆盖同一列，无需再重置为 DBNull。
+            conversionRow[columnIndex] = value;
+            return conversionRow[columnIndex];
         }
 
         private static bool AlarmValuesEqual(object oldValue, object newValue)
@@ -2820,7 +2968,7 @@ namespace UniversalUtilities
 
             try
             {
-                BeginInvoke(new Action(DrainPending));
+                BeginInvoke(drainPendingAction);
             }
             catch (InvalidOperationException)
             {
@@ -2845,9 +2993,11 @@ namespace UniversalUtilities
             PendingCellUpdate inFlight = default(PendingCellUpdate);
             bool hasInFlight = false;
             cellErrorDetailCount = 0;
-            var watch = Stopwatch.StartNew();
+            drainWatch.Restart();
+            var watch = drainWatch;
             try
             {
+                BeginAlarmBatch();
                 // 整批只校验一次外键配置；不受支持的配置按条目记失败，计数语义与逐条校验一致。
                 string foreignKeyError = null;
                 try { EnsureSupportedForeignKeys(); }
@@ -2913,6 +3063,7 @@ namespace UniversalUtilities
             }
             finally
             {
+                EndAlarmBatch();
                 if (!completed)
                 {
                     // 宿主事件等非数据异常逃逸：不再重排定时器，避免同一批失败被无限重试。
@@ -3467,12 +3618,10 @@ namespace UniversalUtilities
 
         private List<DataGridViewColumn> GetColumnsInDisplayOrder()
         {
+            // DisplayIndex 是 0..Count-1 的一个排列，直接按位放置即显示顺序，O(列数) 且免去排序。
             var ordered = new List<DataGridViewColumn>(Columns.Count);
-            foreach (DataGridViewColumn column in Columns)
-            {
-                ordered.Add(column);
-            }
-            ordered.Sort((a, b) => a.DisplayIndex.CompareTo(b.DisplayIndex));
+            for (int i = 0; i < Columns.Count; i++) ordered.Add(null);
+            foreach (DataGridViewColumn column in Columns) ordered[column.DisplayIndex] = column;
             return ordered;
         }
 
@@ -3728,16 +3877,21 @@ namespace UniversalUtilities
                 return;
             }
 
-            DataGridViewRow row = Rows[e.RowIndex];
-            DataRowView view = row.DataBoundItem as DataRowView;
             bool alarm;
-            if (view != null)
+            // 同一轮绘制内每行只判定一次 IsAlarmValue（首格计算并缓存，其余格查缓存）；
+            // 绘制之外（测量/辅助功能等）仍按格实时判定，语义不变。
+            if (!paintingAlarmCycle || !alarmPaintCache.TryGetValue(e.RowIndex, out alarm))
             {
+                DataRowView view = Rows[e.RowIndex].DataBoundItem as DataRowView;
+                if (view == null)
+                {
+                    return;
+                }
                 alarm = IsAlarmRowCore(view.Row);
-            }
-            else
-            {
-                return;
+                if (paintingAlarmCycle)
+                {
+                    alarmPaintCache[e.RowIndex] = alarm;
+                }
             }
 
             if (alarm)
@@ -3746,6 +3900,22 @@ namespace UniversalUtilities
                 e.CellStyle.ForeColor = alarmRowForeColor;
                 if (!alarmRowSelectedBackColor.IsEmpty) e.CellStyle.SelectionBackColor = alarmRowSelectedBackColor;
                 if (!alarmRowSelectedForeColor.IsEmpty) e.CellStyle.SelectionForeColor = alarmRowSelectedForeColor;
+            }
+        }
+
+        /// <summary>每轮绘制开始时清空报警缓存，使行级缓存在绘制周期内一致、周期外不残留。</summary>
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            bool oldPainting = paintingAlarmCycle;
+            paintingAlarmCycle = true;
+            alarmPaintCache.Clear();
+            try
+            {
+                base.OnPaint(e);
+            }
+            finally
+            {
+                paintingAlarmCycle = oldPainting;
             }
         }
 
@@ -3840,6 +4010,7 @@ namespace UniversalUtilities
         private void InvalidateRowHeightCache()
         {
             cachedRowHeightBase = -1;
+            cachedHeaderHeight = -1;
         }
 
         private static void ApplyHeightStyle(DataGridViewCellStyle style, ref Font font, ref Padding padding)
@@ -3872,6 +4043,11 @@ namespace UniversalUtilities
 
         private int ComputeHeaderHeight()
         {
+            // 与行高 base 对称缓存：依赖字体/样式/可见列/DPI，这些变化均经 InvalidateRowHeightCache 失效。
+            if (cachedHeaderHeight >= 0)
+            {
+                return cachedHeaderHeight;
+            }
             int dpi = DeviceDpi > 0 ? DeviceDpi : 96;
             var fontHeights = new Dictionary<Font, int>();
             int height = MeasureFontHeight(ColumnHeadersDefaultCellStyle.Font ?? Font, dpi, fontHeights)
@@ -3882,7 +4058,8 @@ namespace UniversalUtilities
                     DataGridViewCellStyle style = column.HeaderCell.InheritedStyle;
                     height = Math.Max(height, MeasureFontHeight(style.Font ?? Font, dpi, fontHeights) + style.Padding.Vertical);
                 }
-            return Math.Max(4, height + ScaleWidth(HeaderHeightPadding, LogicalDpi, dpi, 1));
+            cachedHeaderHeight = Math.Max(4, height + ScaleWidth(HeaderHeightPadding, LogicalDpi, dpi, 1));
+            return cachedHeaderHeight;
         }
 
         private void ScheduleStyleMetrics()
@@ -3907,20 +4084,21 @@ namespace UniversalUtilities
             finally { updatingStyleMetrics = false; }
         }
 
-        private int ComputeVisibleRowHeight(DataGridViewRow row, int baseHeight, Dictionary<Font, int> fontHeights)
+        private int ComputeVisibleRowHeight(DataGridViewRow row, int baseHeight, Dictionary<Font, int> fontHeights, int[] visibleColumns)
         {
             int height = Math.Max(baseHeight, row.MinimumHeight);
             int dpi = DeviceDpi > 0 ? DeviceDpi : LogicalDpi;
             bool customRow = row.HasDefaultCellStyle && (row.DefaultCellStyle.Font != null || row.DefaultCellStyle.Padding != Padding.Empty);
-            foreach (DataGridViewColumn column in Columns)
-                if (column.Visible)
-                {
-                    // 通常全表共用列/行默认样式，模板高度已覆盖；仅自定义行/单元格需要完整继承样式。
-                    if (!customRow && !row.Cells[column.Index].HasStyle) continue;
-                    DataGridViewCellStyle style = row.Cells[column.Index].InheritedStyle;
-                    height = Math.Max(height, MeasureFontHeight(style.Font ?? Font, dpi, fontHeights)
-                        + style.Padding.Vertical + ScaleWidth(RowHeightPadding, LogicalDpi, dpi, 1));
-                }
+            // 只遍历预先算好的可见列，避免每行重复扫描全部列并判断 Visible。
+            for (int c = 0; c < visibleColumns.Length; c++)
+            {
+                int colIndex = visibleColumns[c];
+                // 通常全表共用列/行默认样式，模板高度已覆盖；仅自定义行/单元格需要完整继承样式。
+                if (!customRow && !row.Cells[colIndex].HasStyle) continue;
+                DataGridViewCellStyle style = row.Cells[colIndex].InheritedStyle;
+                height = Math.Max(height, MeasureFontHeight(style.Font ?? Font, dpi, fontHeights)
+                    + style.Padding.Vertical + ScaleWidth(RowHeightPadding, LogicalDpi, dpi, 1));
+            }
             return height;
         }
 
@@ -3964,6 +4142,10 @@ namespace UniversalUtilities
             }
             updatingRowHeights = true;
             var fontHeights = new Dictionary<Font, int>();
+            var visibleColumnList = new List<int>(Columns.Count);
+            foreach (DataGridViewColumn column in Columns)
+                if (column.Visible) visibleColumnList.Add(column.Index);
+            int[] visibleColumns = visibleColumnList.ToArray();
             SuspendLayout();
             try
             {
@@ -3980,7 +4162,7 @@ namespace UniversalUtilities
                     int last = Math.Min(Rows.Count, first + count);
                     for (int i = first; i < last; i++)
                     {
-                        int target = ComputeVisibleRowHeight(Rows[i], height, fontHeights);
+                        int target = ComputeVisibleRowHeight(Rows[i], height, fontHeights, visibleColumns);
                         int previous = Rows[i].Height;
                         if (previous != target)
                         {
