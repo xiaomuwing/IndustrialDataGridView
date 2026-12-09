@@ -22,14 +22,6 @@ namespace UniversalUtilities.Tests
             }
             protected override object[] GetRowValues(object[] item) { return item; }
         }
-        private sealed class CountingTable : DataTable
-        {
-            public static int RowsCreated;
-            public CountingTable() : base("Archive") { }
-            protected override DataTable CreateInstance() { return new CountingTable(); }
-            protected override DataRow NewRowFromBuilder(DataRowBuilder builder)
-            { RowsCreated++; return base.NewRowFromBuilder(builder); }
-        }
 
         [TestMethod]
         public void 行默认Padding_追加与插入行在首次绘制前足够高()
@@ -77,49 +69,15 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 全量重建_不复制无关归档表的任何数据行()
+        public void 单表表达式列_ShowRows与SetCell都能重算()
         {
-            TestHelpers.RunSta(() => { using (var grid = new Grid(typeof(string))) using (var ds = new DataSet()) {
-                grid.ShowRows(new[] { new object[] { "A" } }); ds.Tables.Add(grid.Table);
-                var archive = new CountingTable(); archive.Columns.Add("Log", typeof(string)); ds.Tables.Add(archive);
-                for (int i = 0; i < 20000; i++) archive.Rows.Add(new string('x', 256));
-                CountingTable.RowsCreated = 0;
-                grid.ShowRows(new[] { new object[] { "B" } });
-                Assert.AreEqual(0, CountingTable.RowsCreated, "不能复制无关表数据"); Assert.AreEqual(20000, archive.Rows.Count);
-            }});
-        }
-
-        [TestMethod]
-        public void 预验证_仅有外键没有关系的传递关联仍被验证()
-        {
-            TestHelpers.RunSta(() => { using (var grid = new Grid(typeof(string))) using (var ds = new DataSet()) {
-                grid.Table.TableName = "Root"; grid.ShowRows(new[] { new object[] { "A" } }); ds.Tables.Add(grid.Table);
-                var child = ds.Tables.Add("Child"); child.Columns.Add("Key", typeof(string)); child.Rows.Add("A");
-                var grandchild = ds.Tables.Add("Grandchild"); grandchild.Columns.Add("Key", typeof(string)); grandchild.Rows.Add("A");
-                child.Constraints.Add(new ForeignKeyConstraint(grid.Table.Columns[0], child.Columns[0]));
-                grandchild.Constraints.Add(new ForeignKeyConstraint(child.Columns[0], grandchild.Columns[0]));
-                Assert.AreEqual(0, ds.Relations.Count);
-                TestHelpers.AssertThrows<ConstraintException>(() => grid.ShowRows(new[] { new object[] { "B" } }));
-                Assert.AreEqual("A", grid.GetItemAt(0)[0]); Assert.IsTrue(ds.EnforceConstraints);
-                grid.ShowRows(new[] { new object[] { "A" } }); Assert.IsTrue(ds.EnforceConstraints);
-                ds.EnforceConstraints = false; grid.ShowRows(new[] { new object[] { "B" } });
-                Assert.IsFalse(ds.EnforceConstraints);
-            }});
-        }
-
-        [TestMethod]
-        public void 预验证_无外键关系的表达式保留关联数据()
-        {
-            TestHelpers.RunSta(() => { using (var grid = new Grid(typeof(string), typeof(int))) using (var ds = new DataSet()) {
-                grid.Table.TableName = "Root"; grid.ShowRows(new[] { new object[] { "A", 0 } }); ds.Tables.Add(grid.Table);
-                var parent = ds.Tables.Add("Parent"); parent.Columns.Add("Key", typeof(string)); parent.Columns.Add("Amount", typeof(int)); parent.Rows.Add("A", 7);
-                ds.Relations.Add("Lookup", parent.Columns[0], grid.Table.Columns[0], false);
-                grid.Table.Columns[1].Expression = "Parent(Lookup).Amount";
-                grid.Table.Columns[1].AllowDBNull = false;
-                grid.ShowRows(new[] { new object[] { "A", null } });
-                Assert.AreEqual(7, grid.Table.Rows[0][1]);
-                TestHelpers.AssertThrows<ConstraintException>(() => grid.ShowRows(new[] { new object[] { "Missing", null } }));
-                Assert.AreEqual("A", grid.GetItemAt(0)[0]); Assert.IsTrue(ds.EnforceConstraints);
+            TestHelpers.RunSta(() => { using (var grid = new Grid(typeof(string), typeof(int), typeof(int))) {
+                grid.Table.Columns[2].Expression = "C1 * 2";
+                grid.ShowRows(new[] { new object[] { "A", 2, null } });
+                Assert.AreEqual(4, grid.Table.Rows[0][2], "ShowRows 后计算列应重算");
+                grid.SetCell(0, 1, 5);
+                Assert.AreEqual(10, grid.Table.Rows[0][2], "SetCell 后计算列应重算");
+                Assert.IsFalse(grid.TrySetCell(0, 2, 99), "计算列不可写");
             }});
         }
 
@@ -138,14 +96,15 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 独立表跨表外键_拒绝未经保证的验证路径()
+        public void 独立表外键_写入入口明确拒绝()
         {
             TestHelpers.RunSta(() => { using (var grid = new Grid(typeof(string))) using (var parent = new DataTable()) {
                 grid.ShowRows(new[] { new object[] { "A" } });
                 parent.Columns.Add("Key", typeof(string)); parent.PrimaryKey = new[] { parent.Columns[0] }; parent.Rows.Add("A");
                 grid.Table.Constraints.Add(new ForeignKeyConstraint(parent.Columns[0], grid.Table.Columns[0]));
                 var original = grid.Table.Rows[0];
-                Assert.ThrowsExactly<InvalidOperationException>(() => grid.ShowRows(new[] { new object[] { "Unknown" } }));
+                var ex = TestHelpers.AssertThrows<InvalidOperationException>(() => grid.ShowRows(new[] { new object[] { "Unknown" } }));
+                StringAssert.Contains(ex.Message, "外键");
                 Assert.AreSame(original, grid.Table.Rows[0]);
             }});
         }

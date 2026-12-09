@@ -51,49 +51,46 @@ namespace UniversalUtilities.Tests
                 finally { TestHelpers.DeleteDirectory(dir); }
             });
         }
-        private static DataSet AttachParent(Grid grid)
-        {
-            var ds = new DataSet();
-            var parent = ds.Tables.Add("Parent");
-            parent.Columns.Add("Name", typeof(string));
-            parent.PrimaryKey = new[] { parent.Columns[0] };
-            parent.Rows.Add("A"); parent.Rows.Add("B");
-            grid.Table.TableName = "Child";
-            ds.Tables.Add(grid.Table);
-            ds.Relations.Add("Names", parent.Columns[0], grid.Table.Columns[0]);
-            return ds;
-        }
-
         [TestMethod]
-        public void 外键重建失败_保留原行对象映射选中和约束()
+        public void 数据源加入DataSet_全量重建与后台写入明确拒绝()
         {
-            TestHelpers.RunSta(() => { using (var grid = new Grid()) {
+            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet()) {
                 var item = Row("A"); grid.ShowRows(new[] { item });
-                using (var ds = AttachParent(grid)) {
-                    grid.Rows[0].Selected = true;
-                    DataRow original = grid.Table.Rows[0];
-                    TestHelpers.AssertThrows<ConstraintException>(() => grid.ShowRows(new[] { Row("Unknown") }));
-                    Assert.AreSame(original, grid.Table.Rows[0]); Assert.AreSame(item, grid.GetItemAt(0));
-                    Assert.AreSame(item, grid.GetSelectedItems()[0]); Assert.IsTrue(ds.EnforceConstraints);
-                    grid.ShowRows(new[] { Row("B") });
-                    Assert.AreEqual("B", grid.Table.Rows[0][0]); Assert.IsTrue(ds.EnforceConstraints);
-                }
+                grid.ClearSelection(); grid.Rows[0].Selected = true;
+                DataRow original = grid.Table.Rows[0];
+                ds.Tables.Add(grid.Table);
+                var handle = grid.Handle;
+                Assert.IsTrue(handle != IntPtr.Zero);
+                var ex = TestHelpers.AssertThrows<InvalidOperationException>(() => grid.ShowRows(new[] { Row("B") }));
+                StringAssert.Contains(ex.Message, "DataSet");
+                Assert.AreSame(original, grid.Table.Rows[0]);
+                grid.PostCellUpdate(new CellUpdate(0, 1, 5));
+                PumpUntil(() => grid.FailedCellUpdateCount == 1);
+                Assert.IsNotNull(grid.LastCellUpdateError);
+                ds.Tables.Remove(grid.Table);
+                Assert.AreSame(item, grid.GetItemAt(0));
+                Assert.AreSame(item, grid.GetSelectedItems()[0]);
             }});
         }
 
         [TestMethod]
-        public void 父表重建_拒绝悬空子行且允许保留引用的有效替换()
+        public void 表含外键_写入入口明确拒绝并可恢复()
         {
-            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet()) {
+            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var parent = new DataTable("Parent")) {
                 var item = Row("A"); grid.ShowRows(new[] { item });
-                grid.Table.TableName = "Parent"; ds.Tables.Add(grid.Table);
-                var child = ds.Tables.Add("Child"); child.Columns.Add("Name", typeof(string)); child.Rows.Add("A");
-                ds.Relations.Add("Names", grid.Table.Columns[0], child.Columns[0]);
-                TestHelpers.AssertThrows<ConstraintException>(() => grid.ShowRows(new[] { Row("B") }));
-                Assert.AreSame(item, grid.GetItemAt(0)); Assert.IsTrue(ds.EnforceConstraints);
-                grid.ShowRows(new[] { Row("A", 2) });
-                Assert.AreEqual(2.0, grid.Table.Rows[0][1]); Assert.AreEqual("A", child.Rows[0][0]);
-                Assert.IsTrue(ds.EnforceConstraints);
+                parent.Columns.Add("Name", typeof(string));
+                parent.PrimaryKey = new[] { parent.Columns[0] };
+                parent.Rows.Add("A");
+                var foreignKey = new ForeignKeyConstraint(parent.Columns[0], grid.Table.Columns[0]) { ConstraintName = "FK_Name" };
+                grid.Table.Constraints.Add(foreignKey);
+                var ex = TestHelpers.AssertThrows<InvalidOperationException>(() => grid.ShowRows(new[] { Row("A") }));
+                StringAssert.Contains(ex.Message, "外键");
+                Assert.AreEqual("A", grid.Table.Rows[0][0]);
+                Assert.ThrowsExactly<InvalidOperationException>(() => grid.TrySetCell(0, 1, 2));
+                grid.Table.Constraints.Remove(foreignKey);
+                grid.ShowRows(new[] { Row("B") });
+                Assert.AreEqual("B", grid.Table.Rows[0][0]);
+                Assert.AreNotSame(item, grid.GetItemAt(0));
             }});
         }
 
@@ -111,24 +108,22 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 后台外键与只读失败_记账且继续消费()
+        public void 后台只读失败_记账且继续消费()
         {
             TestHelpers.RunSta(() => { using (var grid = new Grid()) {
                 grid.ShowRows(new[] { Row("A") });
-                using (var ds = AttachParent(grid)) {
-                    grid.Table.Columns[2].ReadOnly = true; var handle = grid.Handle;
-                    int escaped = 0;
-                    ThreadExceptionEventHandler handler = (s, e) => escaped++;
-                    Application.ThreadException += handler;
-                    try {
-                        var thread = new Thread(() => grid.PostUpdates(new[] {
-                            new CellUpdate(0, 0, "Unknown"), new CellUpdate(0, 2, true), new CellUpdate(0, 1, 5) }));
-                        thread.Start(); thread.Join();
-                        PumpUntil(() => (double)grid.Table.Rows[0][1] == 5);
-                        Assert.AreEqual(2L, grid.FailedCellUpdateCount); Assert.AreEqual(0, escaped);
-                        Assert.IsNotNull(grid.LastCellUpdateError); Assert.IsTrue(ds.EnforceConstraints);
-                    } finally { Application.ThreadException -= handler; }
-                }
+                grid.Table.Columns[2].ReadOnly = true; var handle = grid.Handle;
+                int escaped = 0;
+                ThreadExceptionEventHandler handler = (s, e) => escaped++;
+                Application.ThreadException += handler;
+                try {
+                    var thread = new Thread(() => grid.PostUpdates(new[] {
+                        new CellUpdate(0, 2, true), new CellUpdate(0, 1, 5) }));
+                    thread.Start(); thread.Join();
+                    PumpUntil(() => (double)grid.Table.Rows[0][1] == 5);
+                    Assert.AreEqual(1L, grid.FailedCellUpdateCount); Assert.AreEqual(0, escaped);
+                    Assert.IsNotNull(grid.LastCellUpdateError);
+                } finally { Application.ThreadException -= handler; }
             }});
         }
 

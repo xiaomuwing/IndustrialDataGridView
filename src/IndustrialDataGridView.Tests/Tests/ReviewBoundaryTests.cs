@@ -28,60 +28,6 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 无关表引用外部父表_不阻断当前表重建()
-        {
-            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet { EnforceConstraints = false }) using (var parent = new DataTable("Outside")) {
-                ds.Tables.Add(grid.Table); parent.Columns.Add("Id", typeof(string)); parent.Rows.Add("A");
-                var other = new DataTable("Other"); other.Columns.Add("Id", typeof(string));
-                other.Constraints.Add(new ForeignKeyConstraint(parent.Columns[0], other.Columns[0]));
-                ds.Tables.Add(other);
-                grid.ShowRows(new[] { new object[] { "A", 1 } });
-                Assert.AreEqual("A", grid.GetItemAt(0)[0]); Assert.IsFalse(ds.EnforceConstraints);
-            }});
-        }
-
-        [TestMethod]
-        public void 关联表引用外部父表_明确报配置错误并保留原数据()
-        {
-            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet { EnforceConstraints = false }) using (var parent = new DataTable("Outside")) {
-                var original = new object[] { "A", 1 }; grid.ShowRows(new[] { original }); ds.Tables.Add(grid.Table);
-                parent.Columns.Add("Id", typeof(string)); parent.Rows.Add("A");
-                var child = new DataTable("Child"); child.Columns.Add("Id", typeof(string)); child.Rows.Add("A");
-                child.Constraints.Add(new ForeignKeyConstraint(parent.Columns[0], child.Columns[0]));
-                ds.Tables.Add(child);
-#if NET10_0_OR_GREATER
-                // .NET 10 在建立 DataRelation 时即拒绝跨 DataSet 的外键关系，
-                // 因此“关联表携带外部外键”的控件配置错误分支无法在 .NET 10 正常构造。
-                var ex = Assert.ThrowsExactly<InvalidOperationException>(() =>
-                    ds.Relations.Add("Link", grid.Table.Columns[0], child.Columns[0], false));
-                StringAssert.Contains(ex.Message, "DataSets");
-#else
-                ds.Relations.Add("Link", grid.Table.Columns[0], child.Columns[0], false);
-                var ex = Assert.ThrowsExactly<InvalidOperationException>(() => grid.ShowRows(new[] { new object[] { "B", 2 } }));
-                StringAssert.Contains(ex.Message, "DataSet");
-#endif
-                Assert.AreSame(original, grid.GetItemAt(0));
-            }});
-        }
-
-        [TestMethod]
-        public void 跳过无关外部外键_仍恢复关联表达式和表内约束()
-        {
-            TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet { EnforceConstraints = false }) using (var outside = new DataTable()) {
-                ds.Tables.Add(grid.Table);
-                var parent = ds.Tables.Add("Parent"); parent.Columns.Add("Id", typeof(string)); parent.Columns.Add("Amount", typeof(int)); parent.Rows.Add("A", 7);
-                ds.Relations.Add("Lookup", parent.Columns[0], grid.Table.Columns[0], false);
-                grid.Table.Columns[1].Expression = "Parent(Lookup).Amount"; grid.Table.Columns[0].Unique = true;
-                outside.Columns.Add("Id", typeof(int));
-                var unrelated = new DataTable("Unrelated"); unrelated.Columns.Add("Id", typeof(int));
-                unrelated.Constraints.Add(new ForeignKeyConstraint(outside.Columns[0], unrelated.Columns[0])); ds.Tables.Add(unrelated);
-                grid.ShowRows(new[] { new object[] { "A", null } });
-                Assert.AreEqual(7, grid.Table.Rows[0][1]); Assert.IsTrue(grid.Table.Columns[0].Unique);
-                Assert.AreEqual(1, unrelated.Constraints.Count); Assert.AreEqual(3, ds.Tables.Count);
-            }});
-        }
-
-        [TestMethod]
         public void 备份恢复警告_成功保存后清空()
         {
             LayoutTest((grid, dir) => {

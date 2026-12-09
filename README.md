@@ -3,7 +3,7 @@
 `IndustrialDataGridView<T>` 同时提供 **.NET Framework 4.8** 和 **.NET 10** 两个版本，包含：
 
 - **IndustrialDataGridView**：类库，生成 `IndustrialDataGridView.dll`；
-- **IndustrialDataGridView.Tests**：MSTest 测试（91 个用例，包含 49 个可靠性与审核修复回归用例和 18 个审查修复用例）；
+- **IndustrialDataGridView.Tests**：MSTest 测试（86 个用例，覆盖控件行为与回归）；
 - **IndustrialDataGridView.Demo**：Windows 窗体演示程序。
 
 **主分支同时包含两个版本。**
@@ -15,7 +15,17 @@
 | .NET Framework 4.8 | `v4.8` | `IndustrialDataGridView.sln` | 根目录版本，面向现有 .NET Framework 调用方 |
 | .NET 10 | `net10.0-windows` | [`net10/IndustrialDataGridView.NET10.sln`](net10/IndustrialDataGridView.NET10.sln) | 独立移植工程，见 [`net10/README.md`](net10/README.md) |
 
-两个版本当前各有 **91 项测试**，并且**共用同一份源码**（`net10/` 的三个工程通过链接文件编译根目录 `src/` 下的源文件，不再保留副本）。.NET 10 版本与 .NET Framework 版本的刷新速度、处理器和内存占用对比见 [net10/PERFORMANCE.md](net10/PERFORMANCE.md)。
+两个版本当前各有 **86 项测试**，并且**共用同一份源码**（`net10/` 的三个工程通过链接文件编译根目录 `src/` 下的源文件，不再保留副本）。.NET 10 版本与 .NET Framework 版本的刷新速度、处理器和内存占用对比见 [net10/PERFORMANCE.md](net10/PERFORMANCE.md)。
+
+## 数据源约束
+
+控件的 `Table` 必须是**独立单表**：
+
+- 不能加入 `DataSet`（`Table.DataSet` 必须为 `null`）；
+- 不能带外键（父表）或 `DataRelation`；
+- 控件不做跨表校验，也不复制关联表数据；主从数据的校验与维护由宿主负责。
+
+不符合时，`ShowRows` / `ClearRows` / `SetCell` / `ApplyUpdates` 等行列操作抛 `InvalidOperationException`，后台消费按失败计数（`FailedCellUpdateCount`），不会写入任何单元格。单表内的表达式列（`DataColumn.Expression`）、唯一约束和 `ReadOnly` 列仍然支持。
 
 ## 环境
 
@@ -109,14 +119,7 @@ src\IndustrialDataGridView.Tests\bin\Debug\IndustrialDataGridView.Tests.dll
 src\IndustrialDataGridView.Demo\bin\Debug\IndustrialDataGridView.Demo.exe
 ```
 
-Release 直接可用的类库在 `dist\`：
-
-```
-dist\IndustrialDataGridView.dll
-dist\Newtonsoft.Json.dll
-```
-
-类库为 **AnyCPU**；Demo 和测试为 **x86**。如果宿主是 x86 工业程序，直接引用 DLL 即可。
+类库为 **AnyCPU**；Demo 和测试为 **x86**。宿主直接引用构建输出 `src\IndustrialDataGridView\bin\Release\IndustrialDataGridView.dll`。
 
 ## 测试
 
@@ -126,7 +129,7 @@ pwsh -NoProfile -File .\run-tests.ps1
 pwsh -NoProfile -File .\run-tests.ps1 -Filter "FullyQualifiedName~IndustrialDataGridViewTests"
 ```
 
-当前 91 个用例全部通过。回归覆盖后台更新与增删/重建、外键与只读列异常、UI 消息响应、空值、锁定列换序、备份恢复与保存重试、迁移回滚、选中通知、字体/Padding、稳定行句柄，以及隔离布局路径的 Demo 窗口排序刷新和逐列显隐；`Tests/ReviewFixTests.cs` 覆盖 2026-12 代码审查的修复项（宿主事件异常不再无限重试、用户列宽不被自动加宽覆盖、锁定列身份不受布局文件影响、Shift+单击多列排序、批次完成回调、`RefreshItem`、报警判定扩展点、预验证只导入被引用的父表行、宿主最小宽度保留、报警数值判定、`SetRow` 原子性、数组列等值免写、`RefreshItem` 不重复发布行快照）。审核历史文档已清理；当前验证结果以本文和测试结果为准。
+当前 86 个用例全部通过。回归覆盖后台更新与增删/重建、只读列异常、数据源约束（非独立单表被拒绝）、UI 消息响应、空值、锁定列换序、备份恢复与保存重试、迁移回滚、选中通知、字体/Padding、稳定行句柄，以及隔离布局路径的 Demo 窗口排序刷新和逐列显隐；`Tests/ReviewFixTests.cs` 覆盖 2026-12 代码审查的修复项（宿主事件异常不再无限重试、用户列宽不被自动加宽覆盖、锁定列身份不受布局文件影响、Shift+单击多列排序、批次完成回调、`RefreshItem`、报警判定扩展点、宿主最小宽度保留、报警数值判定、`SetRow` 原子性、数组列等值免写、`RefreshItem` 不重复发布行快照）。审核历史文档已清理；当前验证结果以本文和测试结果为准。
 
 脚本先通过 `vswhere` 查找已安装的最新工具，再回退到 PATH；也可指定 `-MSBuildPath` 和 `-VSTestPath`。遇到编译器服务器版本冲突时，加 `-DisableSharedCompilation`。本次验证使用该参数。
 
@@ -158,7 +161,7 @@ pwsh -NoProfile -File .\run-tests.ps1 -Filter "FullyQualifiedName~IndustrialData
 - 后台队列按每批最多 2048 条、8 ms 检查预算消费（正常情况下由时间预算先触发），后续批次通过 UI 定时器调度，为输入和绘制留出消息处理机会；未变化的单元格值不会重复触发绑定通知。`ApplyUpdates` 的返回值仍包含成功接受的相同值更新。实测投递路径的吞吐从约 3 万条/秒提升到 13–15 万条/秒；1000 行 × 8 列 @ 4 Hz 不再触及 10 万条队列上限。
 - 宿主在 `Table.ColumnChanged` 等事件里抛异常时，消费循环**不会**无限重试：异常照常抛给宿主，队列里剩余的更新等下一次投递或句柄重建时继续消费。
 - 需要“这一批处理完了”的通知时用 `PostUpdates(updates, completed)`：整批每一条都出队并记账后在 UI 线程回调一次，参数是应用/失败/丢弃条数；空批也会回调。控件未创建句柄或已释放时不会回调。
-- 所有数据写入入口将 `null` 统一处理为 `DBNull.Value`。`ShowRows` 先在隔离副本中验证类型与约束；存在 DataSet 时只导入通过外键或 DataRelation 连通的关联表数据，无关归档/日志表的行不复制；**当前表上的外键所指向的直接父表只导入新行实际引用到的键值行**（被其它关联表引用的表仍整表导入）。仍复制整个 DataSet 的结构以保留关系、表达式和命名空间。只在初始化/隐藏时重建，实时刷新使用增量接口。
+- 所有数据写入入口将 `null` 统一处理为 `DBNull.Value`。`ShowRows` 先在单表副本中验证类型与约束；数据源必须是独立单表（见[数据源约束](#数据源约束)），不复制关联表数据。只在初始化/隐藏时重建，实时刷新使用增量接口。
 - `GetSelectedItems()` / `SelectedItems` / `GetItemAt()` 返回的是行**最近一次绑定**的 `<T>` 对象。`SetCell` / `ApplyUpdates` / `PostUpdates` 只改界面单元格，**不回写这个对象**；宿主只推送单元格值时读到的是旧内容，需要同步时用 `RefreshItem(rowIndex, item)`（只换对象，不写单元格、不使行句柄失效，选中行会补发一次 `SelectionChanged`）或 `SetRow`（整行替换）。
 - 行操作期间的 `SelectionChanged` 会合并到对象映射完成之后通知；选中行被 `SetRow` 替换后也会通知新的对象。
 - `ColumnStruct.sortable = true` 的列允许点击列头排序：单击按该列排序（再次单击切换方向），**Shift+单击把该列追加为第二排序列**，多列排序不再被下一次单击整条覆盖。宿主也可以用 `SortBy(new[] { new SortDescriptor("Name", true), new SortDescriptor("Value", false) })` 直接设置多列排序。可排序列的 `SortMode` 为 `Programmatic`（表头点击由控件处理），宿主直接调用 `grid.Sort(...)` 或改 `Table.DefaultView.Sort` 仍然有效，下一次列头点击会以当前表达式为准重新开始。
@@ -179,9 +182,11 @@ pwsh -NoProfile -File .\run-tests.ps1 -Filter "FullyQualifiedName~IndustrialData
 
 以下限制来自 `DataGridView` 本身或控件的既定设计，本次没有改动，做法是写清楚而不是绕过去：
 
+- **数据源只能是独立单表**：`Table` 不能加入 `DataSet`，也不能带外键（父表）或 `DataRelation`；写入与读取行对象的操作都会明确拒绝，控件不做跨表校验、不复制关联数据。主从结构请在宿主侧维护后，把当前表移出 `DataSet` 或另建单表投影再交给控件。
+- **含表达式列的表不能使用 `SetRow`**：表达式列的 `ReadOnly` 恒为 `true`，`SetRow` 会在写入前的只读列检查中抛 `ArgumentException`；请改用 `SetCell` / `ApplyUpdates` 逐列写入，或用 `RefreshItem` 只替换行对象。`ShowRows`、`SetCell` 与计算列重算不受影响。
 - **1000 行 / 256 列硬上限**：`MaxRowCount` / `MaxColumnCount` 是常量。控件为每一行都创建真实的 `DataGridViewRow` 与单元格对象（实测 1000×256 约占 10 MB 内存，`ShowRows` 单次约 0.2–0.5 秒），提高上限会直接放大内存和重建时间。需要更大规模时应改用 `DataGridView.VirtualMode` + `CellValueNeeded`，这需要重写行映射与排队的目标解析，不在本次修改范围内。
-- **可见状态下不能全量重建**：`ShowRows` / `ClearRows` 在控件可见时抛异常。`ShowRows` 的开销主要来自 WinForms 重新创建全部行与单元格（256 列时实测与改动前一致），去掉预验证里的重复读回和裁剪父表导入只改善关联表场景，不会改变这个量级。“刷新按钮重新拉全表”仍需先隐藏控件或窗体。
-- **运行期不能增删列**：行映射、外键预验证和布局键都建立在“列在构造时固定”上，`EnsureRowMapping` 在列数变化时会明确报错。列集合可变的场景请重建控件实例。
+- **可见状态下不能全量重建**：`ShowRows` / `ClearRows` 在控件可见时抛异常。`ShowRows` 的开销主要来自 WinForms 重新创建全部行与单元格（256 列时实测与改动前一致），去掉预验证里的重复读回不会改变这个量级。“刷新按钮重新拉全表”仍需先隐藏控件或窗体。
+- **运行期不能增删列**：行映射和布局键都建立在“列在构造时固定”上，`EnsureRowMapping` 在列数变化时会明确报错。列集合可变的场景请重建控件实例。
 - **不支持单元格编辑**：控件固定 `ReadOnly = true` 与 `EditMode = EditProgrammatically`。宿主若自行打开 `grid.ReadOnly` 与列的 `ReadOnly`，需要自己处理 `BeginEdit` / 校验 / 提交，并注意用户编辑不会回写行对象（用 `RefreshItem` 或 `SetRow` 同步）。
 - **冻结行、分组、合计行、合并单元格、行拖拽排序**：`DataGridView` 不提供前四项；行拖拽需要宿主自行打开 `AllowDrop` 并处理鼠标事件。
 - **布局文件是 UI 线程同步读写**：`LayoutFile` 赋值后不会自动加载，必须显式调用 `LoadLayout()`；网络盘或慢设备会阻塞界面，建议每个控件使用本地文件。
@@ -217,7 +222,7 @@ pwsh -NoProfile -File .\run-tests.ps1 -Filter "FullyQualifiedName~IndustrialData
 
 等值比较先按实际 DataColumn 存储规则转换，覆盖 bool、string、DateTime、Guid、TimeSpan、数值等支持的目标类型；使用 Table.Locale，并保留 DateTimeMode。转换在未绑定的临时行中完成，相等值不试写实际数据表，因此不发送多余的绑定通知；byte[] 按内容比较；object 列保留原对象类型，其中其它数组类型沿用引用语义。
 
-**外键验证要求父子表位于同一 DataSet，且 EnforceConstraints=true。** 控件不会替宿主打开原本关闭的约束。独立 DataTable 上的外键不在支持范围内；控件检测到当前表携带此类外键时会拒绝操作并给出配置错误，后台单元格写入计失败。独立父表无法枚举其它独立表对它的引用，不能依赖此检测代替正确的 DataSet 配置。受支持配置下的 ShowRows 预验证失败会保留原数据、映射、选中和约束开关。
+**数据源必须是独立单表。** 加入 `DataSet`、带外键（父表）或 `DataRelation` 的配置不受支持：`ShowRows` / `ClearRows` / `SetCell` / `ApplyUpdates` 明确抛 `InvalidOperationException`，后台消费按失败计数；控件不做跨表校验，也不会写入任何单元格。`ShowRows` 预验证在单表副本中完成，失败会保留原数据、映射和选中。
 
 动态增删表格时，后台生产者可以保存稳定句柄，避免投递前缓存的索引过期：
 
@@ -239,11 +244,9 @@ grid.PostCellUpdate(row, valueColumn, latestValue);
 
 布局读写接口仍为 UI 线程同步操作，建议每个控件独占一个本地文件；网络盘或慢设备不保证 UI 延迟。Demo 使用用户本地目录，关闭保存失败会提示；窗口测试在构造时传入临时路径，不读取真实用户布局。成功保存清空 LastLayoutWarning。迁移先解析并备份旧文件，保留当前布局快照，应用成功后才发布新文件；应用或发布失败回滚界面及保存状态，旧文件保留。宿主事件持续抛异常导致回滚也失败时，将两次错误一起报告。旧文件清理失败单独记录警告。
 
-预验证发现关联表的外键指向 DataSet 外部时明确报告配置错误；无关表的外部外键不阻断当前表。因 DataSet.Clone 也不能处理此配置，遇到无关外部外键时仅重建当前连通分量的验证结构，并恢复内部关系与表达式。
-
 样式改变后的行高/表头重算合并到下一条 UI 消息；测量包含实际继承字体与 Padding。新行创建时立即按最新列、行、交替行和行模板样式初始化高度，不必等待滚动或下一轮消息；模板取奇偶行所需高度的最大值，避免裁剪。DPI 变化只重新计算宽度和最小宽度，不回放旧显隐/列序。Demo 已按 [Microsoft 的 .NET Framework 高 DPI 配置说明](https://learn.microsoft.com/en-us/dotnet/desktop/winforms/high-dpi-support-in-windows-forms) 启用 PerMonitorV2；真实多显示器 DPI 切换尚未验收。
 
-列结构和原 DataSource 必须保持固定，增删行须用控件 API；可增加数据约束、设置列 ReadOnly。多列排序用 Shift+单击列头或 `SortBy`（`Table.DefaultView.Sort` 仍然可用，但下一次单击列头会重置为单列排序）；过滤用 `Table.DefaultView.RowFilter`。外部行集合变更会标记映射待检查，同数量换行也会在读取选中对象时明确报错，不再静默返回空集合；这仍不是任意 DataTable/Columns 修改的完整兼容层。允许零列，零列时 SaveLayout 返回 false；format 遵循类型格式化语义，字符串不会因此获得数值格式；非法 alignment 由 WinForms 校验。长文本可启用 `ShowCellToolTips` 或配置 WrapMode/框架自动行高，默认测量仍按单行文本设计。
+列结构和原 DataSource 必须保持固定，增删行须用控件 API；可增加数据约束、设置列 ReadOnly，单表内的表达式列（`DataColumn.Expression`）也会在写入后重算。多列排序用 Shift+单击列头或 `SortBy`（`Table.DefaultView.Sort` 仍然可用，但下一次单击列头会重置为单列排序）；过滤用 `Table.DefaultView.RowFilter`。外部行集合变更会标记映射待检查，同数量换行也会在读取选中对象时明确报错，不再静默返回空集合；这仍不是任意 DataTable/Columns 修改的完整兼容层。允许零列，零列时 SaveLayout 返回 false；format 遵循类型格式化语义，字符串不会因此获得数值格式；非法 alignment 由 WinForms 校验。长文本可启用 `ShowCellToolTips` 或配置 WrapMode/框架自动行高，默认测量仍按单行文本设计。
 
 Demo 的 250ms 定时器仍是 **4Hz 演示配置**，控件没有 4Hz 限制。生产刷新率需要结合实际行列数量和更新量验证。
 

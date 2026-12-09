@@ -27,6 +27,11 @@ namespace UniversalUtilities
     /// 或线程安全的 <see cref="PostUpdates"/> 修改变化了的单元格。
     /// </para>
     /// <para>
+    /// 数据源约束：控件内部的 <see cref="DataTable"/> 必须是独立单表——不加入 <see cref="DataSet"/>，
+    /// 也不携带外键（父表）。控件不做跨表校验、不复制关联表数据；不符合的配置在行列操作入口抛
+    /// <see cref="InvalidOperationException"/>（后台消费计入失败）。主从数据的校验与维护由宿主负责。
+    /// </para>
+    /// <para>
     /// 选中行通过 <see cref="GetSelectedItems"/> / <see cref="SelectedItems"/> 直接取回对应的
     /// <typeparamref name="T"/> 列表；增删行后映射自动维护。
     /// </para>
@@ -484,7 +489,8 @@ namespace UniversalUtilities
         /// 控件内部的 <see cref="DataTable"/>。派生类可直接读取；修改请使用
         /// <see cref="SetCell(int,int,object)"/> / <see cref="ApplyUpdates"/> / <see cref="PostUpdates"/>，
         /// 不要直接改行集合（会绕过上限与线程检查）。
-        /// 外键验证要求父子表位于同一 DataSet，并启用 EnforceConstraints；独立表外键不受支持。
+        /// 数据源必须是独立单表：不能加入 <see cref="DataSet"/>，也不能带外键（父表）；
+        /// 不符合的配置在行列操作入口抛配置错误。
         /// </summary>
         public DataTable Table
         {
@@ -547,13 +553,13 @@ namespace UniversalUtilities
         /// </exception>
         /// <remarks>
         /// 全量重建会重置选中行与滚动位置，这是本控件的既定语义；常规 0.1 秒刷新请勿调用本方法。
-        /// 外键验证要求父子表位于同一 DataSet 且 EnforceConstraints=true；独立表跨表外键不受支持。
-        /// 预验证复制 DataSet 的结构，但只复制通过外键/关系连通的关联表数据，不复制无关归档或日志行。
+        /// 数据源被限定为独立单表（见 <see cref="Table"/>）；预验证在单表副本中完成，
+        /// 失败时保留原数据、映射和选中。
         /// </remarks>
         public void ShowRows(IReadOnlyList<T> rows)
         {
             EnsureUiThread();
-            EnsureSupportedForeignKeys();
+            EnsureSingleTableSource();
             if (rows == null)
             {
                 throw new ArgumentNullException(nameof(rows));
@@ -567,16 +573,13 @@ namespace UniversalUtilities
                 throw new InvalidOperationException("全量重建不能在控件可见时执行；请先隐藏控件或窗体，或改用 SetCell/ApplyUpdates 做增量刷新。");
             }
 
-            // 关联表的数据也是外键验证的一部分；仅 Clone 当前表不能验证跨表约束。
+            // 预验证在单表副本中完成：类型转换、AllowDBNull、MaxLength、唯一约束等都由
+            // DataTable 自身校验；数据源被限定为独立单表（见 EnsureSingleTableSource），
+            // 因此不需要复制 DataSet 结构或导入关联表。
             var items = new List<T>(rows.Count);
             var valuesList = new List<object[]>(rows.Count);
-            HashSet<DataTable> relatedTables;
-            using (DataSet stagedSet = CreateValidationDataSet(out relatedTables))
-            using (DataTable staged = stagedSet == null ? dataTable.Clone()
-                : stagedSet.Tables[dataTable.TableName, dataTable.Namespace])
+            using (DataTable staged = dataTable.Clone())
             {
-                bool enforce = dataTable.DataSet != null && dataTable.DataSet.EnforceConstraints;
-                if (stagedSet != null) stagedSet.EnforceConstraints = false;
                 staged.Rows.Clear();
                 for (int i = 0; i < rows.Count; i++)
                 {
@@ -587,11 +590,6 @@ namespace UniversalUtilities
                     // 直接复用这份值写入实际表，省掉逐行再读回一份 ItemArray 的开销。
                     valuesList.Add(values);
                     items.Add(item);
-                }
-                if (stagedSet != null)
-                {
-                    ImportRelatedRows(stagedSet, staged, relatedTables);
-                    stagedSet.EnforceConstraints = enforce;
                 }
             }
 
@@ -637,255 +635,31 @@ namespace UniversalUtilities
             ForceFirstColumnVisible();
         }
 
-        private void EnsureSupportedForeignKeys()
-        {
-            foreach (Constraint constraint in dataTable.Constraints)
-            {
-                var foreignKey = constraint as ForeignKeyConstraint;
-                if (foreignKey == null) continue;
-
-                DataTable relatedTable;
-                try
-                {
-                    // .NET 10 会在访问 RelatedTable 时直接拒绝跨 DataSet 的关系。
-                    relatedTable = foreignKey.RelatedTable;
-                }
-                catch (InvalidOperationException)
-                {
-                    throw new InvalidOperationException("外键验证要求父子表位于同一 DataSet；独立 DataTable 上的外键不受支持。");
-                }
-
-                if (dataTable.DataSet == null || relatedTable.DataSet != dataTable.DataSet)
-                    throw new InvalidOperationException("外键验证要求父子表位于同一 DataSet；独立 DataTable 上的外键不受支持。");
-            }
-        }
-
-        private DataSet CreateValidationDataSet(out HashSet<DataTable> relatedTables)
-        {
-            DataSet source = dataTable.DataSet;
-            relatedTables = null;
-            if (source == null) return null;
-            // 保留关系/表达式/命名空间等完整结构；无关大表仅有空结构，不导入数据。
-            var neighbors = new Dictionary<DataTable, HashSet<DataTable>>();
-            var externalReferences = new HashSet<DataTable>();
-            foreach (DataTable table in source.Tables) neighbors.Add(table, new HashSet<DataTable>());
-            foreach (DataTable table in source.Tables)
-                foreach (Constraint constraint in table.Constraints)
-                    if (constraint is ForeignKeyConstraint foreignKey)
-                    {
-                        DataTable relatedTable;
-                        try
-                        {
-                            // .NET 10 禁止访问跨 DataSet 的 RelatedTable；视为外部依赖并跳过。
-                            relatedTable = foreignKey.RelatedTable;
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            externalReferences.Add(table);
-                            continue;
-                        }
-
-                        if (!neighbors.ContainsKey(relatedTable))
-                        {
-                            externalReferences.Add(table);
-                            continue;
-                        }
-                        neighbors[table].Add(relatedTable);
-                        neighbors[relatedTable].Add(table);
-                    }
-            // createConstraints=false 的关系也可能供 Parent/Child 表达式使用。
-            foreach (DataRelation relation in source.Relations)
-            {
-                neighbors[relation.ParentTable].Add(relation.ChildTable);
-                neighbors[relation.ChildTable].Add(relation.ParentTable);
-            }
-            var related = new HashSet<DataTable> { dataTable };
-            var pending = new Queue<DataTable>(); pending.Enqueue(dataTable);
-            while (pending.Count > 0)
-            {
-                DataTable current = pending.Dequeue();
-                if (externalReferences.Contains(current))
-                    throw new InvalidOperationException("当前表的关联数据含外部外键；相关父子表必须位于同一 DataSet。");
-                foreach (DataTable next in neighbors[current])
-                    if (related.Add(next)) pending.Enqueue(next);
-            }
-
-            // DataSet.Clone 本身也无法克隆指向集合外部的外键。此时只重建有效连通分量的结构。
-            DataSet staged = externalReferences.Count == 0 ? source.Clone() : CloneConnectedSchema(source, related);
-            try
-            {
-                staged.EnforceConstraints = false;
-                relatedTables = related;
-                return staged;
-            }
-            catch { staged.Dispose(); throw; }
-        }
-
         /// <summary>
-        /// 把关联表数据导入暂存集。直接父表只导入新行实际引用到的键值行，其余关联表整表导入：
-        /// 既保留跨表外键与表达式校验，又避免每次全量重建都复制整张父表。
+        /// 校验数据源是控件支持的“独立单表”：不加入 <see cref="DataSet"/>，也不携带外键（父表）。
+        /// 控件不做跨表校验，也不复制关联表数据；不符合的配置在行列操作入口明确拒绝。
         /// </summary>
-        private void ImportRelatedRows(DataSet stagedSet, DataTable staged, HashSet<DataTable> related)
+        private void EnsureSingleTableSource()
         {
-            DataSet source = dataTable.DataSet;
-            if (source == null || related == null) return;
-
-            // 其它关联表引用到的表不能裁剪，否则会破坏那些表的校验与表达式。
-            var protectedTables = new HashSet<DataTable>();
-            foreach (DataTable table in related)
+            DataSet owner = dataTable.DataSet;
+            if (owner != null)
             {
-                if (table == dataTable) continue;
-                foreach (Constraint constraint in table.Constraints)
-                {
-                    var foreignKey = constraint as ForeignKeyConstraint;
-                    if (foreignKey == null) continue;
-                    try { protectedTables.Add(foreignKey.RelatedTable); }
-                    catch (InvalidOperationException) { /* 跨 DataSet 的关系无法读取，保守处理：不裁剪 */ protectedTables.Add(table); }
-                }
-            }
-            foreach (DataRelation relation in source.Relations)
-            {
-                DataTable parent = relation.ParentTable;
-                DataTable child = relation.ChildTable;
-                if (!related.Contains(parent) || !related.Contains(child)) continue;
-                // 两个其它关联表之间的关系里，子表的行可能被父表的 Child(关系) 表达式依赖，必须整表导入。
-                // 当前表作为子表引用父表时只需要被引用到的父行，不在此保护范围内。
-                if (child != dataTable && parent != dataTable)
-                {
-                    protectedTables.Add(child);
-                }
+                throw new InvalidOperationException(
+                    "控件数据源必须是独立 DataTable：当前表已加入 DataSet '" + owner.DataSetName
+                    + "'。请改用不加入 DataSet 的单一表。");
             }
 
-            // 当前表上的每个外键：记录新行引用到的父键值。同一父表可能有多个外键，任一命中即导入。
-            var referencedKeys = new Dictionary<DataTable, List<KeyValuePair<HashSet<string>, DataColumn[]>>>();
             foreach (Constraint constraint in dataTable.Constraints)
             {
-                var foreignKey = constraint as ForeignKeyConstraint;
-                if (foreignKey == null) continue;
-                DataTable parent;
-                try { parent = foreignKey.RelatedTable; }
-                catch (InvalidOperationException) { continue; }
-                if (parent == dataTable || !related.Contains(parent) || protectedTables.Contains(parent)) continue;
-
-                var keys = new HashSet<string>(StringComparer.Ordinal);
-                foreach (DataRow row in staged.Rows) keys.Add(BuildRowKey(row, foreignKey.Columns));
-                List<KeyValuePair<HashSet<string>, DataColumn[]>> filters;
-                if (!referencedKeys.TryGetValue(parent, out filters))
+                if (constraint is ForeignKeyConstraint)
                 {
-                    filters = new List<KeyValuePair<HashSet<string>, DataColumn[]>>();
-                    referencedKeys.Add(parent, filters);
-                }
-                filters.Add(new KeyValuePair<HashSet<string>, DataColumn[]>(keys, foreignKey.RelatedColumns));
-            }
-
-            foreach (DataTable table in source.Tables)
-            {
-                if (table == dataTable || !related.Contains(table)) continue;
-                DataTable target = stagedSet.Tables[table.TableName, table.Namespace];
-                List<KeyValuePair<HashSet<string>, DataColumn[]>> filters;
-                if (!referencedKeys.TryGetValue(table, out filters))
-                {
-                    foreach (DataRow row in table.Rows) target.ImportRow(row);
-                    continue;
-                }
-                foreach (DataRow row in table.Rows)
-                {
-                    // 已删除行读不到当前值，也无法判断是否被引用；整行导入属于安全方向（多导不会造成误判）。
-                    if (row.RowState == DataRowState.Deleted || IsReferenced(row, filters))
-                    {
-                        target.ImportRow(row);
-                    }
+                    string name = constraint.ConstraintName;
+                    throw new InvalidOperationException(
+                        "控件数据源必须是独立 DataTable：当前表含外键约束"
+                        + (string.IsNullOrEmpty(name) ? "" : " '" + name + "'")
+                        + "（存在父表）。请移除外键或改用独立单表。");
                 }
             }
-        }
-
-        private static bool IsReferenced(DataRow row, List<KeyValuePair<HashSet<string>, DataColumn[]>> filters)
-        {
-            foreach (KeyValuePair<HashSet<string>, DataColumn[]> filter in filters)
-            {
-                if (filter.Key.Contains(BuildRowKey(row, filter.Value))) return true;
-            }
-            return false;
-        }
-
-        private static string BuildRowKey(DataRow row, DataColumn[] columns)
-        {
-            var parts = new string[columns.Length];
-            for (int i = 0; i < columns.Length; i++)
-            {
-                object value = row[columns[i].Ordinal];
-                parts[i] = value == null || value == DBNull.Value ? "\u0000" : value.ToString();
-            }
-            return string.Join("\u0001", parts);
-        }
-
-        private static DataSet CloneConnectedSchema(DataSet source, HashSet<DataTable> related)
-        {
-            var result = new DataSet(source.DataSetName) { Namespace = source.Namespace, Prefix = source.Prefix,
-                Locale = source.Locale, CaseSensitive = source.CaseSensitive, EnforceConstraints = false };
-            var copies = new Dictionary<DataTable, DataTable>();
-            try
-            {
-                foreach (DataTable table in source.Tables)
-                {
-                    if (!related.Contains(table)) continue;
-                    bool hasExpressions = false;
-                    foreach (DataColumn column in table.Columns) hasExpressions |= column.Expression.Length != 0;
-                    DataTable copy;
-                    if (!hasExpressions)
-                    {
-                        // 保留表内约束、自增状态等标准 Clone 行为；跨表外键稍后补齐。
-                        copy = table.Clone();
-                        copy.Namespace = table.Namespace;
-                    }
-                    else
-                    {
-                        // 单表 Clone 会过早绑定 Parent/Child 表达式；等关系齐全后再恢复表达式。
-                        copy = new DataTable(table.TableName) { Namespace = table.Namespace, Prefix = table.Prefix,
-                            Locale = table.Locale, CaseSensitive = table.CaseSensitive, MinimumCapacity = table.MinimumCapacity };
-                        foreach (DataColumn column in table.Columns)
-                        {
-                            var target = new DataColumn(column.ColumnName, column.DataType) { Caption = column.Caption,
-                                AllowDBNull = column.AllowDBNull, ReadOnly = column.ReadOnly, MaxLength = column.MaxLength,
-                                Namespace = column.Namespace, Prefix = column.Prefix, ColumnMapping = column.ColumnMapping,
-                                AutoIncrementSeed = column.AutoIncrementSeed, AutoIncrementStep = column.AutoIncrementStep,
-                                AutoIncrement = column.AutoIncrement, DefaultValue = column.DefaultValue };
-                            if (column.DataType == typeof(DateTime)) target.DateTimeMode = column.DateTimeMode;
-                            copy.Columns.Add(target);
-                        }
-                        foreach (Constraint constraint in table.Constraints)
-                            if (constraint is UniqueConstraint unique)
-                            {
-                                var columns = new DataColumn[unique.Columns.Length];
-                                for (int i = 0; i < columns.Length; i++) columns[i] = copy.Columns[unique.Columns[i].Ordinal];
-                                copy.Constraints.Add(new UniqueConstraint(unique.ConstraintName, columns, unique.IsPrimaryKey));
-                            }
-                    }
-                    result.Tables.Add(copy); copies.Add(table, copy);
-                }
-                foreach (DataTable table in related)
-                    foreach (Constraint constraint in table.Constraints)
-                        if (constraint is ForeignKeyConstraint key && !copies[table].Constraints.Contains(key.ConstraintName))
-                            copies[table].Constraints.Add(new ForeignKeyConstraint(key.ConstraintName,
-                                MapColumns(key.RelatedColumns, copies), MapColumns(key.Columns, copies)) {
-                                DeleteRule = key.DeleteRule, UpdateRule = key.UpdateRule, AcceptRejectRule = key.AcceptRejectRule });
-                foreach (DataRelation relation in source.Relations)
-                    if (related.Contains(relation.ParentTable) && related.Contains(relation.ChildTable))
-                        result.Relations.Add(new DataRelation(relation.RelationName, MapColumns(relation.ParentColumns, copies),
-                            MapColumns(relation.ChildColumns, copies), false) { Nested = relation.Nested });
-                foreach (DataTable table in related)
-                    foreach (DataColumn column in table.Columns)
-                        if (column.Expression.Length != 0) copies[table].Columns[column.Ordinal].Expression = column.Expression;
-                return result;
-            }
-            catch { result.Dispose(); throw; }
-        }
-
-        private static DataColumn[] MapColumns(DataColumn[] columns, Dictionary<DataTable, DataTable> copies)
-        {
-            var result = new DataColumn[columns.Length];
-            for (int i = 0; i < columns.Length; i++) result[i] = copies[columns[i].Table].Columns[columns[i].Ordinal];
-            return result;
         }
 
         /// <summary>
@@ -1218,10 +992,13 @@ namespace UniversalUtilities
         /// <summary>
         /// 清空全部行。与 <see cref="ShowRows"/> 一样，只允许在控件不可见时调用。
         /// </summary>
-        /// <exception cref="InvalidOperationException">控件当前可见。</exception>
+        /// <exception cref="InvalidOperationException">
+        /// 控件当前可见；或数据源不是独立单表（见 <see cref="Table"/>）。
+        /// </exception>
         public void ClearRows()
         {
             EnsureUiThread();
+            EnsureSingleTableSource();
             if (IsReallyVisible())
             {
                 throw new InvalidOperationException("清空行不能在控件可见时执行；请先隐藏控件或窗体。");
@@ -1558,7 +1335,8 @@ namespace UniversalUtilities
             ValidateRowIndex(rowIndex);
             ValidateColumnIndex(columnIndex);
             cellErrorDetailCount = 0;
-            if (!TrySetCellCore(rowIndex, columnIndex, value, false))
+            // ValidateRowIndex 已校验过数据源配置，这里不再重复枚举约束。
+            if (!TrySetCellCore(rowIndex, columnIndex, value, true))
             {
                 throw new ArgumentException(LastCellUpdateError, nameof(value), lastCellUpdateException);
             }
@@ -1599,7 +1377,8 @@ namespace UniversalUtilities
                 RecordCellError("单元格索引越界: 行 " + rowIndex + ", 列 " + columnIndex);
                 return false;
             }
-            return TrySetCellCore(rowIndex, columnIndex, value, false);
+            // IsValidCell 里的 EnsureRowMapping 已校验过数据源配置。
+            return TrySetCellCore(rowIndex, columnIndex, value, true);
         }
 
         /// <summary>
@@ -1637,8 +1416,8 @@ namespace UniversalUtilities
 
             int applied = 0;
             int failed = 0;
-            // 整批只校验一次外键配置：不受支持的配置按原有语义直接抛配置错误，不写任何单元格。
-            EnsureSupportedForeignKeys();
+            // 整批只校验一次数据源配置：非独立单表直接抛配置错误，不写任何单元格。
+            EnsureSingleTableSource();
             cellErrorDetailCount = 0;
             BeginAlarmBatch();
             try
@@ -2710,9 +2489,9 @@ namespace UniversalUtilities
             return IsValidCell(rowIndex, columnIndex, false);
         }
 
-        private bool IsValidCell(int rowIndex, int columnIndex, bool foreignKeysChecked)
+        private bool IsValidCell(int rowIndex, int columnIndex, bool configurationChecked)
         {
-            EnsureRowMapping(rowIndex, foreignKeysChecked);
+            EnsureRowMapping(rowIndex, configurationChecked);
             return rowIndex >= 0 && rowIndex < dataTable.Rows.Count
                 && columnIndex >= 0 && columnIndex < dataTable.Columns.Count;
         }
@@ -2722,9 +2501,9 @@ namespace UniversalUtilities
             EnsureRowMapping(rowIndex, false);
         }
 
-        private void EnsureRowMapping(int rowIndex, bool foreignKeysChecked)
+        private void EnsureRowMapping(int rowIndex, bool configurationChecked)
         {
-            if (!foreignKeysChecked) EnsureSupportedForeignKeys();
+            if (!configurationChecked) EnsureSingleTableSource();
             if (!ReferenceEquals(DataSource, dataTable) || dataTable.Rows.Count != rowItems.Count
                 || rowUpdateTargets.Count != rowItems.Count || dataTable.Columns.Count != columnDefinitions.Length
                 || Columns.Count != columnDefinitions.Length
@@ -2762,18 +2541,18 @@ namespace UniversalUtilities
             }
         }
 
-        private bool TrySetCellCore(int rowIndex, int columnIndex, object value, bool foreignKeysChecked)
+        private bool TrySetCellCore(int rowIndex, int columnIndex, object value, bool configurationChecked)
         {
-            return TrySetCellCore(dataTable.Rows[rowIndex], rowIndex, columnIndex, value, foreignKeysChecked);
+            return TrySetCellCore(dataTable.Rows[rowIndex], rowIndex, columnIndex, value, configurationChecked);
         }
 
-        private bool TrySetCellCore(DataRow row, int rowIndex, int columnIndex, object value, bool foreignKeysChecked)
+        private bool TrySetCellCore(DataRow row, int rowIndex, int columnIndex, object value, bool configurationChecked)
         {
-            // 后台队列不经过 ValidateRowIndex；不支持的外键配置也须记失败，避免静默接受。
+            // 后台队列不经过 ValidateRowIndex；非独立单表的数据源也须记失败，避免静默接受。
             // 批量入口已在批次开始时校验过，避免每条更新重复枚举约束集合。
-            if (!foreignKeysChecked)
+            if (!configurationChecked)
             {
-                try { EnsureSupportedForeignKeys(); }
+                try { EnsureSingleTableSource(); }
                 catch (InvalidOperationException ex) { RecordCellError(ex.Message, ex); return false; }
             }
             try
@@ -2998,10 +2777,10 @@ namespace UniversalUtilities
             try
             {
                 BeginAlarmBatch();
-                // 整批只校验一次外键配置；不受支持的配置按条目记失败，计数语义与逐条校验一致。
-                string foreignKeyError = null;
-                try { EnsureSupportedForeignKeys(); }
-                catch (InvalidOperationException ex) { foreignKeyError = ex.Message; }
+                // 整批只校验一次数据源配置；非独立单表时按条目记失败，计数语义与逐条校验一致。
+                string configurationError = null;
+                try { EnsureSingleTableSource(); }
+                catch (InvalidOperationException ex) { configurationError = ex.Message; }
 
                 PendingCellUpdate pending;
                 int processed = 0;
@@ -3013,9 +2792,9 @@ namespace UniversalUtilities
                     inFlight = pending;
                     hasInFlight = true;
                     CellUpdate update = pending.Update;
-                    if (foreignKeyError != null)
+                    if (configurationError != null)
                     {
-                        RecordCellError(foreignKeyError);
+                        RecordCellError(configurationError);
                         failed++;
                         CompleteBatchItem(pending.Batch, BatchOutcome.Failed);
                         hasInFlight = false;

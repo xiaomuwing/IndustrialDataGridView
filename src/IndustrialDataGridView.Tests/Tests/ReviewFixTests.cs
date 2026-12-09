@@ -43,15 +43,6 @@ namespace UniversalUtilities.Tests
             }
         }
 
-        private sealed class CountingTable : DataTable
-        {
-            public static int RowsCreated;
-            public CountingTable(string name) : base(name) { }
-            protected override DataTable CreateInstance() { return new CountingTable(TableName); }
-            protected override DataRow NewRowFromBuilder(DataRowBuilder builder)
-            { RowsCreated++; return base.NewRowFromBuilder(builder); }
-        }
-
         private sealed class ByteGrid : IndustrialDataGridView<object[]>
         {
             public ByteGrid() : base(new[] {
@@ -328,28 +319,17 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void ShowRows_只导入被引用的父表行且悬空引用仍然报错()
+        public void ApplyUpdates_数据源加入DataSet时抛配置错误()
         {
             TestHelpers.RunSta(() => { using (var grid = new Grid()) using (var ds = new DataSet()) {
-                grid.Table.TableName = "Child";
+                grid.ShowRows(new[] { Row("A") });
                 ds.Tables.Add(grid.Table);
-                var parent = new CountingTable("Parent");
-                parent.Columns.Add("Name", typeof(string));
-                parent.PrimaryKey = new[] { parent.Columns[0] };
-                for (int i = 0; i < 20000; i++) parent.Rows.Add("P" + i);
-                ds.Tables.Add(parent);
-                ds.Relations.Add("fk", parent.Columns[0], grid.Table.Columns[0]);
-
-                CountingTable.RowsCreated = 0;
-                grid.ShowRows(new[] { Row("P7") });
-                Assert.AreEqual(1, CountingTable.RowsCreated, "只应导入被新行引用到的父表行");
-                Assert.AreEqual("P7", grid.Table.Rows[0][0]);
-                Assert.AreEqual(20000, parent.Rows.Count, "源表不应被改动");
-
-                CountingTable.RowsCreated = 0;
-                TestHelpers.AssertThrows<ConstraintException>(() => grid.ShowRows(new[] { Row("Missing") }));
-                Assert.AreEqual(0, CountingTable.RowsCreated, "悬空引用不需要导入任何父行就应该失败");
-                Assert.AreEqual("P7", grid.Table.Rows[0][0], "失败时保留原数据");
+                TestHelpers.AssertThrows<InvalidOperationException>(
+                    () => grid.ApplyUpdates(new[] { new CellUpdate(0, 1, 5) }));
+                Assert.AreEqual(1.0, (double)grid.Table.Rows[0][1], "配置错误时不应写入任何单元格");
+                ds.Tables.Remove(grid.Table);
+                Assert.AreEqual(1, grid.ApplyUpdates(new[] { new CellUpdate(0, 1, 5) }));
+                Assert.AreEqual(5.0, (double)grid.Table.Rows[0][1]);
             }});
         }
 
