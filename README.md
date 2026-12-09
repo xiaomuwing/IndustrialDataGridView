@@ -17,6 +17,15 @@
 
 两个版本当前各有 **86 项测试**，并且**共用同一份源码**（`net10/` 的三个工程通过链接文件编译根目录 `src/` 下的源文件，不再保留副本）。.NET 10 版本与 .NET Framework 版本的刷新速度、处理器和内存占用对比见 [net10/PERFORMANCE.md](net10/PERFORMANCE.md)。
 
+## 冻结与维护策略
+
+本项目自 **v1.0.0**（2026-12-10）起进入**功能冻结**，对应 Git tag `v1.0.0`：
+
+- **不再新增功能、不重构、不扩大支持范围**；
+- 保留三类维护：依赖与安全更新（如 `Newtonsoft.Json` 安全通告）、新 .NET 目标框架适配、现场缺陷修复；
+- 任何维护都必须在 .NET Framework 4.8 与 .NET 10 两套测试上重新验证（当前各 86 项），并按语义递增版本号（修复递增补丁号，兼容性变化递增次版本号）；
+- 冻结时仍接受、但不再修改的残留风险见[已接受的残留风险](#已接受的残留风险冻结基线)。
+
 ## 数据源约束
 
 控件的 `Table` 必须是**独立单表**：
@@ -190,6 +199,14 @@ pwsh -NoProfile -File .\run-tests.ps1 -Filter "FullyQualifiedName~IndustrialData
 - **不支持单元格编辑**：控件固定 `ReadOnly = true` 与 `EditMode = EditProgrammatically`。宿主若自行打开 `grid.ReadOnly` 与列的 `ReadOnly`，需要自己处理 `BeginEdit` / 校验 / 提交，并注意用户编辑不会回写行对象（用 `RefreshItem` 或 `SetRow` 同步）。
 - **冻结行、分组、合计行、合并单元格、行拖拽排序**：`DataGridView` 不提供前四项；行拖拽需要宿主自行打开 `AllowDrop` 并处理鼠标事件。
 - **布局文件是 UI 线程同步读写**：`LayoutFile` 赋值后不会自动加载，必须显式调用 `LoadLayout()`；网络盘或慢设备会阻塞界面，建议每个控件使用本地文件。
+
+#### 已接受的残留风险（冻结基线）
+
+以下三类问题只在特定宿主用法下出现，冻结时不做修改，记录在此避免将来重复排查：
+
+- **宿主数据事件抛“数据类异常”时，写入结果与报告不一致**：`Table.ColumnChanged` 等处理器抛出 `ArgumentException` / `DataException` / `FormatException` / `InvalidCastException` / `OverflowException` 时，单元格值已经写入，但 `SetCell` / `ApplyUpdates` 会按失败报告（`FailedCellUpdateCount` 递增）。需要严格失败语义时，请在处理器内自行回滚，或抛出其它异常类型（例如 `InvalidOperationException`，会原样抛给调用方）。
+- **`PostUpdates` 的惰性枚举中途抛异常时不会立即消费已入队项**：已入队的更新要等下一次投递或句柄重建才被调度，带完成回调的批次也会相应推迟。生产者应一次性传入 `List` / 数组，避免在枚举过程中抛异常。
+- **`RowTemplate.DefaultCellStyle` / `RowTemplate.MinimumHeight` 运行期修改不会自动重算行高**：需要显式调用 `ChangeRowHeight()`。通过 `RowsDefaultCellStyle`、列的 `DefaultCellStyle` 或 `DefaultCellStyle` 修改会自动重算。
 
 ### 列数量极限评估
 
