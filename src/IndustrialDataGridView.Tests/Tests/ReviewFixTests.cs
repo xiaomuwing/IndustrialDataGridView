@@ -80,11 +80,12 @@ namespace UniversalUtilities.Tests
 
         private static string[] Display(Grid grid)
         {
+            // 排序后的显示顺序就是 Table.DefaultView 的顺序。
             var result = new List<string>();
-            foreach (DataGridViewRow row in grid.Rows)
+            for (int i = 0; i < grid.Table.DefaultView.Count; i++)
             {
-                var view = row.DataBoundItem as DataRowView;
-                if (view != null) result.Add(view["Name"] + "/" + view["Value"]);
+                DataRowView view = grid.Table.DefaultView[i];
+                result.Add(view["Name"] + "/" + view["Value"]);
             }
             return result.ToArray();
         }
@@ -174,7 +175,7 @@ namespace UniversalUtilities.Tests
 
                 ClickHeader(grid, "Name", false);
                 CollectionAssert.AreEqual(new[] { "A/2", "A/1", "B/2" }, Display(grid));
-                Assert.AreEqual("Name", grid.SortedColumn.Name);
+                Assert.AreEqual(SortOrder.Ascending, grid.Columns["Name"].HeaderCell.SortGlyphDirection, "列头箭头由控件设置");
 
                 ClickHeader(grid, "Value", true);
                 CollectionAssert.AreEqual(new[] { "A/1", "A/2", "B/2" }, Display(grid), "Shift+单击应追加为第二排序列");
@@ -194,7 +195,7 @@ namespace UniversalUtilities.Tests
 
                 grid.SortBy(new[] { new SortDescriptor("Name", true), new SortDescriptor("Value", false) });
                 CollectionAssert.AreEqual(new[] { "A/2", "A/1", "B/2" }, Display(grid));
-                Assert.AreEqual("Name", grid.SortedColumn.Name);
+                Assert.AreEqual(SortOrder.Ascending, grid.Columns["Name"].HeaderCell.SortGlyphDirection, "列头箭头由控件设置");
                 TestHelpers.AssertThrows<ArgumentException>(() => grid.SortBy(new[] { new SortDescriptor("Alarm", true) }));
                 TestHelpers.AssertThrows<ArgumentException>(() => grid.SortBy(new SortDescriptor[0]));
             }});

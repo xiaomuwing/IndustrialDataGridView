@@ -32,7 +32,7 @@ dotnet build .\IndustrialDataGridView.NET10.sln -c Release
 dotnet test .\IndustrialDataGridView.NET10.sln -c Release
 ```
 
-当前 **86 项测试全部通过**（与 .NET Framework 版共用同一份测试源码）。
+当前 **88 项测试全部通过**（与 .NET Framework 版共用同一份测试源码）。
 
 与 .NET Framework 4.8 版本的刷新速度、处理器和内存占用对比见 [性能对比](PERFORMANCE.md)。
 

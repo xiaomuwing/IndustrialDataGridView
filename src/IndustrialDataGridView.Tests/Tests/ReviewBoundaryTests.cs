@@ -67,14 +67,18 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 行高优化_仍保留自定义单元格与行样式()
+        public void 行高统一_自定义单元格与行样式不再改变行高()
         {
             TestHelpers.RunSta(() => { using (var form = new Form { ClientSize = new Size(800, 600) }) using (var grid = new Grid()) using (var font = new Font("Arial", 30)) {
                 grid.ShowRows(new[] { new object[] { "A", 1 }, new object[] { "B", 2 } }); form.Controls.Add(grid); grid.Dock = DockStyle.Fill; form.Show();
                 grid.Rows[0].Cells[1].Style.Font = font; grid.Rows[0].Cells[1].Style.Padding = new Padding(0, 20, 0, 20);
                 grid.Rows[1].DefaultCellStyle.Font = font; grid.Rows[1].DefaultCellStyle.Padding = new Padding(0, 30, 0, 30);
                 Application.DoEvents();
-                Assert.IsTrue(grid.Rows[0].Height >= font.GetHeight() + 40); Assert.IsTrue(grid.Rows[1].Height >= font.GetHeight() + 60);
+                // 虚拟模式所有行等高：单行/单元格样式仍然生效，但不再改变行高。
+                Assert.AreSame(font, grid.Rows[0].Cells[1].InheritedStyle.Font);
+                Assert.AreSame(font, grid.Rows[1].DefaultCellStyle.Font);
+                Assert.AreEqual(grid.RowTemplate.Height, grid.Rows[0].Height);
+                Assert.AreEqual(grid.RowTemplate.Height, grid.Rows[1].Height);
                 form.Hide();
             }});
         }

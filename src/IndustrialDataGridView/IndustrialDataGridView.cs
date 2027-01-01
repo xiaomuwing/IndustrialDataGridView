@@ -56,9 +56,17 @@ namespace UniversalUtilities
     /// <see cref="SaveLayout"/> / <see cref="LoadLayout"/> 等接口操作。
     /// </para>
     /// <para>
-    /// 行列上限：<see cref="MaxRowCount"/>（1000）与 <see cref="MaxColumnCount"/>（256）。
+    /// 显示方式：控件固定使用 <see cref="DataGridView.VirtualMode"/>，不绑定 <see cref="DataGridView.DataSource"/>。
+    /// 单元格的值在绘制时按需从内部表读取，行数只与 <see cref="DataGridView.RowCount"/> 同步，
+    /// 因此行集合的变化和滚动都不需要为每行创建单元格。相应地 <see cref="DataGridView.Sort(DataGridViewColumn, ListSortDirection)"/>、
+    /// <see cref="DataGridView.SortedColumn"/> 和 <see cref="DataGridViewRow.DataBoundItem"/> 不可用：
+    /// 排序由 <see cref="SortBy"/> 或列头点击写入 <c>Table.DefaultView.Sort</c>，列头箭头由控件设置。
+    /// </para>
+    /// <para>
+    /// 行列上限：<see cref="RowLimit"/>（默认 <see cref="MaxRowCount"/>，可调）与 <see cref="MaxColumnCount"/>（256）。
     /// 字号限制：<see cref="MinFontSize"/>（6pt）到 <see cref="MaxFontSize"/>（72pt），始终使用常规字形。
-    /// 表头高度按字体/DPI 手动计算（列头高度不可拖动），行高只调整当前可见行，不可见行在滚动进入可见区时补齐。
+    /// 表头高度按字体/DPI 手动计算（列头高度不可拖动）；行高由行模板统一决定，所有行等高，
+    /// 行高变化时控件重建行集合。
     /// </para>
     /// <para>
     /// 布局文件为带版本号的 JSON，按 <see cref="ColumnStruct.columnName"/> 保存列宽（96 DPI 逻辑像素）与显隐；
@@ -69,8 +77,8 @@ namespace UniversalUtilities
     /// <typeparam name="T">每行承载的数据类型；派生类实现 <see cref="GetRowValues"/> 完成映射。</typeparam>
     public abstract class IndustrialDataGridView<T> : DataGridView
     {
-        /// <summary>允许的最大数据行数。</summary>
-        public const int MaxRowCount = 1000;
+        /// <summary>行上限 <see cref="RowLimit"/> 的默认值。</summary>
+        public const int MaxRowCount = 100000;
 
         /// <summary>允许的最大列数。</summary>
         public const int MaxColumnCount = 256;
@@ -135,7 +143,6 @@ namespace UniversalUtilities
         private volatile bool disposed;
         private bool mutatingRows;
         private bool selectionChangePending;
-        private bool updatingRowHeights;
         private bool updatingStyleMetrics;
         private bool styleMetricsPending;
         private bool rowMappingNeedsValidation;
@@ -179,6 +186,11 @@ namespace UniversalUtilities
         // 报警绘制缓存：同一轮绘制内每行只判定一次 IsAlarmValue，其余单元格查缓存。
         private readonly Dictionary<int, bool> alarmPaintCache = new Dictionary<int, bool>();
         private bool paintingAlarmCycle;
+        /// <summary>DataGridView 列序号 → DataTable 列序号（列在构造时固定，用户换序只改 DisplayIndex）。</summary>
+        private int[] tableColumnIndexByGridColumn;
+        /// <summary>本批已写入、尚未失效的单元格（键 = 数据行号 &lt;&lt; 32 | 列号）。</summary>
+        private HashSet<long> pendingDirtyCells;
+        private int rowLimit = MaxRowCount;
 
         /// <summary>
         /// 构造函数：按列定义建立 DataTable 与显示列，设置外观、双缓冲、字号与行高。
@@ -228,8 +240,14 @@ namespace UniversalUtilities
             dataTable = CreateDataTable(columnDefinitions);
             InitializeGrid(background, selectionColor);
             CreateColumns();
+            tableColumnIndexByGridColumn = new int[Columns.Count];
+            for (int i = 0; i < Columns.Count; i++)
+            {
+                tableColumnIndexByGridColumn[i] = columnIndexByKey[Columns[i].DataPropertyName];
+            }
+            CellValueNeeded += OnCellValueNeededInternal;
+            dataTable.DefaultView.ListChanged += OnDefaultViewListChanged;
             InitializeLockedColumns();
-            DataSource = dataTable;
             ForceFirstColumnVisible();
             ApplyLockedColumnState();
             UpdateRowHeights();
@@ -245,8 +263,6 @@ namespace UniversalUtilities
             ColumnDisplayIndexChanged += OnColumnDisplayIndexChangedInternal;
             ColumnStateChanged += OnColumnStateChangedInternal;
             ColumnHeaderMouseClick += OnColumnHeaderMouseClickInternal;
-            Scroll += OnScrollUpdateRowHeights;
-            Resize += OnResizeUpdateRowHeights;
             CellStyleContentChanged += delegate { ScheduleStyleMetrics(); };
             DefaultCellStyleChanged += delegate { ScheduleStyleMetrics(); };
             ColumnHeadersDefaultCellStyleChanged += delegate { ScheduleStyleMetrics(); };
@@ -255,7 +271,6 @@ namespace UniversalUtilities
             ColumnDefaultCellStyleChanged += delegate { ScheduleStyleMetrics(); };
             CellStyleChanged += delegate { ScheduleStyleMetrics(); };
             RowDefaultCellStyleChanged += delegate { ScheduleStyleMetrics(); };
-            RowsAdded += OnRowsAddedInitializeHeight;
             dataTable.RowChanged += delegate(object sender, DataRowChangeEventArgs e) {
                 if (!mutatingRows && (e.Action == DataRowAction.Add || e.Action == DataRowAction.Rollback)) rowMappingNeedsValidation = true;
             };
@@ -278,6 +293,25 @@ namespace UniversalUtilities
         public new DataGridViewColumnCollection Columns
         {
             get { return base.Columns; }
+        }
+
+        /// <summary>
+        /// 允许的最大数据行数，默认 <see cref="MaxRowCount"/>。虚拟模式不为每行创建单元格，
+        /// 这个上限只用于拦住误传的超大集合；实际规模受内存限制（每行约占 40 字节 × 列数）。
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">值小于 1。</exception>
+        public int RowLimit
+        {
+            get { return rowLimit; }
+            set
+            {
+                EnsureUiThread();
+                if (value < 1)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), "最大行数必须大于 0。");
+                }
+                rowLimit = value;
+            }
         }
 
         /// <summary>
@@ -545,9 +579,9 @@ namespace UniversalUtilities
         /// <summary>
         /// 全量重建：清空现有行，按 <paramref name="rows"/> 的顺序重新填充。
         /// </summary>
-        /// <param name="rows">新的行集合；数量不能超过 <see cref="MaxRowCount"/>。</param>
+        /// <param name="rows">新的行集合；数量不能超过 <see cref="RowLimit"/>。</param>
         /// <exception cref="ArgumentNullException"><paramref name="rows"/> 为 <see langword="null"/>。</exception>
-        /// <exception cref="ArgumentException">行数超过 <see cref="MaxRowCount"/>。</exception>
+        /// <exception cref="ArgumentException">行数超过 <see cref="RowLimit"/>。</exception>
         /// <exception cref="InvalidOperationException">
         /// 控件在已显示的窗体上且当前可见；或派生类的 <see cref="GetRowValues"/> 返回的数组长度不对。
         /// </exception>
@@ -564,9 +598,9 @@ namespace UniversalUtilities
             {
                 throw new ArgumentNullException(nameof(rows));
             }
-            if (rows.Count > MaxRowCount)
+            if (rows.Count > RowLimit)
             {
-                throw new ArgumentException("行数 " + rows.Count + " 超过上限 " + MaxRowCount + "。", nameof(rows));
+                throw new ArgumentException("行数 " + rows.Count + " 超过上限 " + RowLimit + "。", nameof(rows));
             }
             if (IsReallyVisible())
             {
@@ -598,33 +632,25 @@ namespace UniversalUtilities
             PublishRowTargets();
             try
             {
-                DataSource = null;
+                dataTable.BeginLoadData();
                 try
                 {
-                    dataTable.BeginLoadData();
-                    try
+                    dataTable.Rows.Clear();
+                    InvalidateRowUpdateTargets();
+                    rowMap.Clear();
+                    rowItems.Clear();
+                    for (int i = 0; i < valuesList.Count; i++)
                     {
-                        dataTable.Rows.Clear();
-                        InvalidateRowUpdateTargets();
-                        rowMap.Clear();
-                        rowItems.Clear();
-                        for (int i = 0; i < valuesList.Count; i++)
-                        {
-                            DataRow dataRow = dataTable.Rows.Add(valuesList[i]);
-                            rowMap[dataRow] = items[i];
-                            rowItems.Add(items[i]);
-                            lock (targetsLock) { rowUpdateTargets.Add(new RowUpdateTarget(dataRow)); }
-                        }
-                        rowMappingNeedsValidation = false;
+                        DataRow dataRow = dataTable.Rows.Add(valuesList[i]);
+                        rowMap[dataRow] = items[i];
+                        rowItems.Add(items[i]);
+                        lock (targetsLock) { rowUpdateTargets.Add(new RowUpdateTarget(dataRow)); }
                     }
-                    finally
-                    {
-                        dataTable.EndLoadData();
-                    }
+                    rowMappingNeedsValidation = false;
                 }
                 finally
                 {
-                    DataSource = dataTable;
+                    dataTable.EndLoadData();
                 }
             }
             finally
@@ -667,14 +693,16 @@ namespace UniversalUtilities
         /// 之后可通过 <see cref="GetItemAt"/> 或 <see cref="GetSelectedItems"/> 取回。
         /// </summary>
         /// <param name="item">要追加的数据。</param>
-        /// <exception cref="InvalidOperationException">已达到 <see cref="MaxRowCount"/>，或 GetRowValues 返回值不合法。</exception>
+        /// <exception cref="InvalidOperationException">已达到 <see cref="RowLimit"/>，或 GetRowValues 返回值不合法。</exception>
         public void AppendRow(T item)
         {
             EnsureUiThread();
             EnsureRowMapping(-1);
-            if (dataTable.Rows.Count >= MaxRowCount)
+            // 样式刚改过、行高模板还没重算：先同步行高，新增的行才会直接使用最新样式的高度。
+            if (cachedRowHeightBase < 0) UpdateRowHeights();
+            if (dataTable.Rows.Count >= RowLimit)
             {
-                throw new InvalidOperationException("已达到最大行数 " + MaxRowCount + "。");
+                throw new InvalidOperationException("已达到最大行数 " + RowLimit + "。");
             }
 
             object[] values = GetRowValuesChecked(item, dataTable.Rows.Count);
@@ -698,7 +726,7 @@ namespace UniversalUtilities
         /// <param name="rowIndex">插入位置（DataTable 数据顺序，不受列排序影响），0 到当前行数（含）。</param>
         /// <param name="item">要插入的数据。</param>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="rowIndex"/> 不在 0..当前行数 范围内。</exception>
-        /// <exception cref="InvalidOperationException">已达到 <see cref="MaxRowCount"/>，或 GetRowValues 返回值不合法。</exception>
+        /// <exception cref="InvalidOperationException">已达到 <see cref="RowLimit"/>，或 GetRowValues 返回值不合法。</exception>
         public void InsertRow(int rowIndex, T item)
         {
             EnsureUiThread();
@@ -707,14 +735,17 @@ namespace UniversalUtilities
             {
                 throw new ArgumentOutOfRangeException(nameof(rowIndex), "行索引必须在 0.." + dataTable.Rows.Count + " 之间。");
             }
-            if (dataTable.Rows.Count >= MaxRowCount)
+            if (dataTable.Rows.Count >= RowLimit)
             {
-                throw new InvalidOperationException("已达到最大行数 " + MaxRowCount + "。");
+                throw new InvalidOperationException("已达到最大行数 " + RowLimit + "。");
             }
 
             object[] values = GetRowValuesChecked(item, rowIndex);
             DataRow dataRow = dataTable.NewRow();
             dataRow.ItemArray = values;
+            // 样式刚改过、行高模板还没重算：先同步行高，新增的行才会直接使用最新样式的高度。
+            if (cachedRowHeightBase < 0) UpdateRowHeights();
+            List<SelectionEntry> selection = CaptureSelection();
             mutatingRows = true;
             try
             {
@@ -722,6 +753,8 @@ namespace UniversalUtilities
                 rowItems.Insert(rowIndex, item);
                 rowMap[dataRow] = item;
                 lock (targetsLock) { rowUpdateTargets.Insert(rowIndex, new RowUpdateTarget(dataRow)); }
+                SyncRowCount();
+                if (RestoreSelection(selection, false)) selectionChangePending = true;
             }
             finally
             {
@@ -743,6 +776,7 @@ namespace UniversalUtilities
                 throw new InvalidOperationException("行映射未同步；请通过本控件的行操作方法修改行集合。");
             }
 
+            List<SelectionEntry> selection = CaptureSelection();
             mutatingRows = true;
             try
             {
@@ -752,6 +786,8 @@ namespace UniversalUtilities
                 rowMap.Remove(dataRow);
                 rowUpdateTargets[rowIndex].Active = false;
                 lock (targetsLock) { rowUpdateTargets.RemoveAt(rowIndex); }
+                SyncRowCount();
+                if (RestoreSelection(selection, false)) selectionChangePending = true;
             }
             finally
             {
@@ -861,10 +897,8 @@ namespace UniversalUtilities
             {
                 CompleteRowMutation();
             }
-            if (alarmColumnIndex >= 0)
-            {
-                InvalidateDataRow(dataRow);
-            }
+            // 整行替换：虚拟模式没有绑定通知，整行重绘。
+            InvalidateDataRow(dataRow);
         }
 
         /// <summary>返回第一处只读列的索引；没有只读列时返回 -1。</summary>
@@ -933,16 +967,16 @@ namespace UniversalUtilities
 
             if (SelectedRows.Count > 0)
             {
-                var rows = new List<DataGridViewRow>(SelectedRows.Count);
+                var indexes = new List<int>(SelectedRows.Count);
                 foreach (DataGridViewRow row in SelectedRows)
                 {
-                    rows.Add(row);
+                    indexes.Add(row.Index);
                 }
-                rows.Sort((a, b) => a.Index.CompareTo(b.Index));
-                foreach (DataGridViewRow row in rows)
+                indexes.Sort();
+                foreach (int index in indexes)
                 {
                     T item;
-                    if (TryGetItemForDisplayRow(row, out item))
+                    if (TryGetItemForDisplayIndex(index, out item))
                     {
                         selected.Add(item);
                     }
@@ -961,7 +995,7 @@ namespace UniversalUtilities
                 foreach (int index in indexes)
                 {
                     T item;
-                    if (TryGetItemForDisplayRow(Rows[index], out item))
+                    if (TryGetItemForDisplayIndex(index, out item))
                     {
                         selected.Add(item);
                     }
@@ -970,16 +1004,11 @@ namespace UniversalUtilities
             return selected;
         }
 
-        private bool TryGetItemForDisplayRow(DataGridViewRow row, out T item)
+        private bool TryGetItemForDisplayIndex(int displayIndex, out T item)
         {
             item = default(T);
-            if (row == null)
-            {
-                return false;
-            }
-
-            DataRowView view = row.DataBoundItem as DataRowView;
-            if (view != null && rowMap.TryGetValue(view.Row, out item)) return true;
+            DataRow dataRow = GetDataRowForDisplayIndex(displayIndex);
+            if (dataRow != null && rowMap.TryGetValue(dataRow, out item)) return true;
             throw new InvalidOperationException("选中行的对象映射已失效；请使用控件行操作接口，不要直接替换 Table.Rows。");
         }
 
@@ -1009,18 +1038,10 @@ namespace UniversalUtilities
             PublishRowTargets();
             try
             {
-                DataSource = null;
-                try
-                {
-                    dataTable.Rows.Clear();
-                    InvalidateRowUpdateTargets();
-                    rowItems.Clear();
-                    rowMap.Clear();
-                }
-                finally
-                {
-                    DataSource = dataTable;
-                }
+                dataTable.Rows.Clear();
+                InvalidateRowUpdateTargets();
+                rowItems.Clear();
+                rowMap.Clear();
             }
             finally
             {
@@ -1028,6 +1049,183 @@ namespace UniversalUtilities
                 CompleteRowMutation();
             }
             ForceFirstColumnVisible();
+        }
+
+        private void OnCellValueNeededInternal(object sender, DataGridViewCellValueEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex < 0 || e.ColumnIndex >= tableColumnIndexByGridColumn.Length)
+            {
+                return;
+            }
+            DataRow row = GetDataRowForDisplayIndex(e.RowIndex);
+            if (row == null)
+            {
+                return;
+            }
+            e.Value = row[tableColumnIndexByGridColumn[e.ColumnIndex]];
+        }
+
+        /// <summary>显示行索引 → 数据行；没有排序和过滤时两者相同。</summary>
+        private DataRow GetDataRowForDisplayIndex(int displayIndex)
+        {
+            if (displayIndex < 0)
+            {
+                return null;
+            }
+            DataView view = dataTable.DefaultView;
+            if (view.Sort.Length == 0 && view.RowFilter.Length == 0)
+            {
+                return displayIndex < dataTable.Rows.Count ? dataTable.Rows[displayIndex] : null;
+            }
+            return displayIndex < view.Count ? view[displayIndex].Row : null;
+        }
+
+        /// <summary>数据行 → 显示行索引；没有排序和过滤时就是数据行号，否则扫描视图。</summary>
+        private int GetDisplayIndexForDataRow(DataRow dataRow)
+        {
+            DataView view = dataTable.DefaultView;
+            if (view.Sort.Length == 0 && view.RowFilter.Length == 0)
+            {
+                return dataTable.Rows.IndexOf(dataRow);
+            }
+            for (int i = 0; i < view.Count; i++)
+            {
+                if (ReferenceEquals(view[i].Row, dataRow)) return i;
+            }
+            return -1;
+        }
+
+        /// <summary>控件固定使用虚拟模式：不应绑定数据源，也不应被关闭虚拟模式。</summary>
+        private bool IsGridStateExpected()
+        {
+            return DataSource == null && VirtualMode;
+        }
+
+        /// <summary>行集合变化后把网格行数同步为视图行数。</summary>
+        private void SyncRowCount()
+        {
+            int count = dataTable.DefaultView.Count;
+            if (RowCount != count)
+            {
+                RowCount = count;
+            }
+        }
+
+        /// <summary>
+        /// 视图结构变化时同步行数并重绘：宿主直接改 Table.DefaultView.Sort / RowFilter 会重排视图，
+        /// 宿主直接增删 Table.Rows（违反约定）也会改变视图行数。单元格值变化不在这里处理：
+        /// 控件自己的写入由 MarkDirtyCell 精确失效，宿主直接写 Table 不受支持。
+        /// </summary>
+        private void OnDefaultViewListChanged(object sender, ListChangedEventArgs e)
+        {
+            if (disposed || Thread.CurrentThread.ManagedThreadId != ownerThreadId)
+            {
+                return;
+            }
+            if (e.ListChangedType != ListChangedType.Reset
+                && e.ListChangedType != ListChangedType.ItemAdded
+                && e.ListChangedType != ListChangedType.ItemDeleted)
+            {
+                return;
+            }
+            SyncRowCount();
+            Invalidate();
+        }
+
+        /// <summary>虚拟模式没有绑定通知：写入后记脏，批内合并、批末只失效可见的脏单元格。</summary>
+        private void MarkDirtyCell(DataRow row, int columnIndex)
+        {
+            if (alarmBatchDepth > 0)
+            {
+                int rowIndex = dataTable.Rows.IndexOf(row);
+                if (rowIndex < 0)
+                {
+                    return;
+                }
+                if (pendingDirtyCells == null) pendingDirtyCells = new HashSet<long>();
+                pendingDirtyCells.Add(((long)rowIndex << 32) | (uint)columnIndex);
+            }
+            else
+            {
+                InvalidateDirtyCell(row, columnIndex);
+            }
+        }
+
+        private void InvalidateDirtyCell(DataRow row, int columnIndex)
+        {
+            int first, count;
+            if (!TryGetVisibleRowRange(out first, out count))
+            {
+                return;
+            }
+            DataView view = dataTable.DefaultView;
+            if (view.Sort.Length == 0 && view.RowFilter.Length == 0)
+            {
+                int rowIndex = dataTable.Rows.IndexOf(row);
+                if (rowIndex >= first && rowIndex < first + count)
+                {
+                    InvalidateCell(columnIndex, rowIndex);
+                }
+                return;
+            }
+            for (int i = first; i < first + count; i++)
+            {
+                if (GetDataRowForDisplayIndex(i) == row)
+                {
+                    InvalidateCell(columnIndex, i);
+                    return;
+                }
+            }
+        }
+
+        private void FlushDirtyCells()
+        {
+            HashSet<long> cells = pendingDirtyCells;
+            if (cells == null)
+            {
+                return;
+            }
+            pendingDirtyCells = null;
+            if (disposed)
+            {
+                return;
+            }
+            int first, count;
+            if (!TryGetVisibleRowRange(out first, out count))
+            {
+                return;
+            }
+            DataView view = dataTable.DefaultView;
+            if (view.Sort.Length == 0 && view.RowFilter.Length == 0)
+            {
+                foreach (long key in cells)
+                {
+                    int rowIndex = (int)(key >> 32);
+                    if (rowIndex >= first && rowIndex < first + count)
+                    {
+                        InvalidateCell((int)(uint)key, rowIndex);
+                    }
+                }
+                return;
+            }
+            // 有排序或过滤：先把可见的显示行换成数据行号，再按脏单元格精确失效。
+            var displayIndexByDataIndex = new Dictionary<int, int>(count);
+            for (int i = first; i < first + count; i++)
+            {
+                DataRow row = GetDataRowForDisplayIndex(i);
+                if (row != null)
+                {
+                    displayIndexByDataIndex[dataTable.Rows.IndexOf(row)] = i;
+                }
+            }
+            foreach (long key in cells)
+            {
+                int displayIndex;
+                if (displayIndexByDataIndex.TryGetValue((int)(key >> 32), out displayIndex))
+                {
+                    InvalidateCell((int)(uint)key, displayIndex);
+                }
+            }
         }
 
         /// <summary>行操作期间合并选中通知，确保宿主读取到已完成的对象映射。</summary>
@@ -1055,6 +1253,7 @@ namespace UniversalUtilities
         /// </summary>
         private void CompleteRowMutation(bool targetsChanged)
         {
+            SyncRowCount();
             if (targetsChanged)
             {
                 // 只递增版本，不立即复制；下一次投递在 GetRowTargetsSnapshot 中按需发布。
@@ -1113,6 +1312,7 @@ namespace UniversalUtilities
             {
                 return;
             }
+            FlushDirtyCells();
             HashSet<DataRow> rows = pendingAlarmRows;
             pendingAlarmRows = null;
             if (rows == null || rows.Count == 0)
@@ -1126,8 +1326,8 @@ namespace UniversalUtilities
             }
             for (int i = first; i < first + count; i++)
             {
-                DataRowView view = Rows[i].DataBoundItem as DataRowView;
-                if (view != null && rows.Contains(view.Row))
+                DataRow row = GetDataRowForDisplayIndex(i);
+                if (row != null && rows.Contains(row))
                 {
                     InvalidateRow(i);
                 }
@@ -1137,10 +1337,10 @@ namespace UniversalUtilities
         private bool IsDataRowSelected(DataRow dataRow)
         {
             foreach (DataGridViewRow row in SelectedRows)
-                if ((row.DataBoundItem as DataRowView)?.Row == dataRow) return true;
+                if (GetDataRowForDisplayIndex(row.Index) == dataRow) return true;
             if (SelectedRows.Count == 0)
                 foreach (DataGridViewCell cell in SelectedCells)
-                    if ((Rows[cell.RowIndex].DataBoundItem as DataRowView)?.Row == dataRow) return true;
+                    if (cell.RowIndex >= 0 && GetDataRowForDisplayIndex(cell.RowIndex) == dataRow) return true;
             return false;
         }
 
@@ -1156,7 +1356,9 @@ namespace UniversalUtilities
                 return;
             }
             for (int i = first; i < first + count; i++)
-                if ((Rows[i].DataBoundItem as DataRowView)?.Row == dataRow) { InvalidateRow(i); break; }
+            {
+                if (GetDataRowForDisplayIndex(i) == dataRow) { InvalidateRow(i); break; }
+            }
         }
 
         private void InvalidateRowUpdateTargets()
@@ -1306,11 +1508,10 @@ namespace UniversalUtilities
             var seen = new HashSet<int>();
             for (int displayIndex = first; displayIndex <= last; displayIndex++)
             {
-                DataGridViewRow row = Rows[displayIndex];
-                DataRowView view = row.DataBoundItem as DataRowView;
-                if (view != null)
+                DataRow dataRow = GetDataRowForDisplayIndex(displayIndex);
+                if (dataRow != null)
                 {
-                    int dataIndex = dataTable.Rows.IndexOf(view.Row);
+                    int dataIndex = dataTable.Rows.IndexOf(dataRow);
                     if (dataIndex >= 0 && seen.Add(dataIndex))
                     {
                         indexes.Add(dataIndex);
@@ -1687,8 +1888,10 @@ namespace UniversalUtilities
         /// <param name="sorts">按优先级排列的排序列；至少要有一列。</param>
         /// <remarks>
         /// 列头点击与本方法共用同一份排序状态：单击列头会重置为单列排序，Shift+单击追加为多列排序。
-        /// 宿主直接改 <c>Table.DefaultView.Sort</c> 或调用 <see cref="DataGridView.Sort(DataGridViewColumn, ListSortDirection)"/>
-        /// 之后，下一次列头点击会以当前表达式为准重新开始。
+        /// 宿主直接改 <c>Table.DefaultView.Sort</c> 之后，下一次列头点击会以当前表达式为准重新开始。
+        /// 虚拟模式下框架的 <see cref="DataGridView.Sort(DataGridViewColumn, ListSortDirection)"/> 和
+        /// <see cref="DataGridView.SortedColumn"/> 不可用：排序结果以 <c>Table.DefaultView.Sort</c> 为准，
+        /// 列头箭头由控件设置在第一排序列上。
         /// </remarks>
         /// <exception cref="ArgumentNullException"><paramref name="sorts"/> 为 <see langword="null"/>。</exception>
         /// <exception cref="ArgumentException">没有排序列、列键不存在，或该列不允许排序。</exception>
@@ -1768,22 +1971,15 @@ namespace UniversalUtilities
         private void ApplySortColumns()
         {
             DataGridViewColumn primary = FindColumnByKey(sortColumns[0].Key);
-            // 先让框架更新列头排序箭头（它会把 DefaultView.Sort 覆盖成单列），再套用完整的多列表达式。
-            Sort(primary, sortColumns[0].Ascending ? ListSortDirection.Ascending : ListSortDirection.Descending);
-            if (sortColumns.Count == 1)
-            {
-                appliedSortExpression = dataTable.DefaultView.Sort;
-                return;
-            }
-
+            // 虚拟模式下框架的 Sort 不可用：完整的多列表达式直接写视图，列头箭头由控件设置。
             string expression = BuildSortExpression();
             appliedSortExpression = expression;
             if (!string.Equals(dataTable.DefaultView.Sort, expression, StringComparison.Ordinal))
             {
                 dataTable.DefaultView.Sort = expression;
-                // 多列表达式在框架的 Sorted 之后才生效，这里补发一次，宿主读到的就是最终顺序。
-                OnSorted(EventArgs.Empty);
             }
+            primary.HeaderCell.SortGlyphDirection = sortColumns[0].Ascending ? SortOrder.Ascending : SortOrder.Descending;
+            OnSorted(EventArgs.Empty);
         }
 
         private string BuildSortExpression()
@@ -2089,7 +2285,7 @@ namespace UniversalUtilities
                 throw;
             }
         }
-        /// <summary>把字号放大 0.5 磅（上限 <see cref="MaxFontSize"/>），并同步刷新可见行高与行模板。</summary>
+        /// <summary>把字号放大 0.5 磅（上限 <see cref="MaxFontSize"/>），并同步刷新行高。</summary>
         public void IncreaseFont()
         {
             EnsureUiThread();
@@ -2103,7 +2299,7 @@ namespace UniversalUtilities
             ApplyFont(new Font(Font.Name, next, FontStyle.Regular, GraphicsUnit.Point));
         }
 
-        /// <summary>把字号缩小 0.5 磅（下限 <see cref="MinFontSize"/>），并同步刷新可见行高与行模板。</summary>
+        /// <summary>把字号缩小 0.5 磅（下限 <see cref="MinFontSize"/>），并同步刷新行高。</summary>
         public void DecreaseFont()
         {
             EnsureUiThread();
@@ -2118,7 +2314,7 @@ namespace UniversalUtilities
         }
 
         /// <summary>
-        /// 恢复默认字号（<see cref="DefaultFontSize"/>，常规字形），并同步刷新可见行高与行模板。
+        /// 恢复默认字号（<see cref="DefaultFontSize"/>，常规字形），并同步刷新行高。
         /// 只改字号：宿主设置的字体族保持不变。
         /// </summary>
         public void ResetFontSize()
@@ -2128,7 +2324,7 @@ namespace UniversalUtilities
             ApplyFont(new Font(family, DefaultFontSize, FontStyle.Regular, GraphicsUnit.Point));
         }
 
-        /// <summary>按当前字体与 DPI 重新计算行模板与当前可见行；不可见行在滚动进入可见区时补齐。</summary>
+        /// <summary>按当前字体与 DPI 重新计算行高；行高变化时重建行集合（滚动位置与选中内容保留）。</summary>
         public void ChangeRowHeight()
         {
             EnsureUiThread();
@@ -2313,6 +2509,8 @@ namespace UniversalUtilities
         private void InitializeGrid(Color background, Color selectionColor)
         {
             AutoGenerateColumns = false;
+            // 固定虚拟模式：不绑定 DataSource，值由 CellValueNeeded 按需提供，行数只与 RowCount 同步。
+            VirtualMode = true;
             AllowUserToAddRows = false;
             AllowUserToDeleteRows = false;
             AllowUserToResizeRows = false;
@@ -2504,12 +2702,13 @@ namespace UniversalUtilities
         private void EnsureRowMapping(int rowIndex, bool configurationChecked)
         {
             if (!configurationChecked) EnsureSingleTableSource();
-            if (!ReferenceEquals(DataSource, dataTable) || dataTable.Rows.Count != rowItems.Count
+            if (!IsGridStateExpected() || dataTable.Rows.Count != rowItems.Count
                 || rowUpdateTargets.Count != rowItems.Count || dataTable.Columns.Count != columnDefinitions.Length
                 || Columns.Count != columnDefinitions.Length
+                || RowCount != dataTable.DefaultView.Count
                 || (rowIndex >= 0 && rowIndex < rowUpdateTargets.Count
                     && !ReferenceEquals(rowUpdateTargets[rowIndex].Row, dataTable.Rows[rowIndex])))
-                throw new InvalidOperationException("数据绑定或行列集合被外部修改；请使用控件的行操作接口，保持固定列和原 DataSource。");
+                throw new InvalidOperationException("数据绑定或行列集合被外部修改；请使用控件的行操作接口，保持固定列，不要给控件绑定 DataSource 或关闭 VirtualMode。");
             if (rowMappingNeedsValidation)
             {
                 for (int i = 0; i < rowItems.Count; i++)
@@ -2565,6 +2764,7 @@ namespace UniversalUtilities
                     return true;
                 }
                 row[columnIndex] = value;
+                MarkDirtyCell(row, columnIndex);
                 if (columnIndex == alarmColumnIndex)
                 {
                     object newAlarmValue = row[columnIndex];
@@ -2817,7 +3017,7 @@ namespace UniversalUtilities
                         hasInFlight = false;
                         continue;
                     }
-                    if (pending.Target.Row.RowState == DataRowState.Detached || !ReferenceEquals(DataSource, dataTable))
+                    if (pending.Target.Row.RowState == DataRowState.Detached || !IsGridStateExpected())
                     {
                         RecordCellError(CanRecordCellErrorDetail()
                             ? "目标行或数据绑定被外部修改，更新未应用。"
@@ -3661,12 +3861,12 @@ namespace UniversalUtilities
             // 绘制之外（测量/辅助功能等）仍按格实时判定，语义不变。
             if (!paintingAlarmCycle || !alarmPaintCache.TryGetValue(e.RowIndex, out alarm))
             {
-                DataRowView view = Rows[e.RowIndex].DataBoundItem as DataRowView;
-                if (view == null)
+                DataRow dataRow = GetDataRowForDisplayIndex(e.RowIndex);
+                if (dataRow == null)
                 {
                     return;
                 }
-                alarm = IsAlarmRowCore(view.Row);
+                alarm = IsAlarmRowCore(dataRow);
                 if (paintingAlarmCycle)
                 {
                     alarmPaintCache[e.RowIndex] = alarm;
@@ -3808,18 +4008,6 @@ namespace UniversalUtilities
             return height;
         }
 
-        private void OnRowsAddedInitializeHeight(object sender, DataGridViewRowsAddedEventArgs e)
-        {
-            if (disposed) return;
-            int height = ComputeRowHeight();
-            RowTemplate.Height = height;
-            for (int i = e.RowIndex; i < e.RowIndex + e.RowCount && i < Rows.Count; i++)
-            {
-                int target = Math.Max(height, Rows[i].MinimumHeight);
-                if (Rows[i].Height != target) Rows[i].Height = target;
-            }
-        }
-
         private int ComputeHeaderHeight()
         {
             // 与行高 base 对称缓存：依赖字体/样式/可见列/DPI，这些变化均经 InvalidateRowHeightCache 失效。
@@ -3863,24 +4051,6 @@ namespace UniversalUtilities
             finally { updatingStyleMetrics = false; }
         }
 
-        private int ComputeVisibleRowHeight(DataGridViewRow row, int baseHeight, Dictionary<Font, int> fontHeights, int[] visibleColumns)
-        {
-            int height = Math.Max(baseHeight, row.MinimumHeight);
-            int dpi = DeviceDpi > 0 ? DeviceDpi : LogicalDpi;
-            bool customRow = row.HasDefaultCellStyle && (row.DefaultCellStyle.Font != null || row.DefaultCellStyle.Padding != Padding.Empty);
-            // 只遍历预先算好的可见列，避免每行重复扫描全部列并判断 Visible。
-            for (int c = 0; c < visibleColumns.Length; c++)
-            {
-                int colIndex = visibleColumns[c];
-                // 通常全表共用列/行默认样式，模板高度已覆盖；仅自定义行/单元格需要完整继承样式。
-                if (!customRow && !row.Cells[colIndex].HasStyle) continue;
-                DataGridViewCellStyle style = row.Cells[colIndex].InheritedStyle;
-                height = Math.Max(height, MeasureFontHeight(style.Font ?? Font, dpi, fontHeights)
-                    + style.Padding.Vertical + ScaleWidth(RowHeightPadding, LogicalDpi, dpi, 1));
-            }
-            return height;
-        }
-
         private void UpdateRowHeights()
         {
             if (disposed)
@@ -3903,74 +4073,132 @@ namespace UniversalUtilities
             if (RowTemplate.Height != height)
             {
                 RowTemplate.Height = height;
+                RecreateRowsForNewHeight();
             }
-            UpdateVisibleRowHeights(height);
         }
 
         /// <summary>
-        /// 只调整当前可见行的行高：1000 行时逐行设置 <see cref="DataGridViewRow.Height"/> 会触发
-        /// 大量布局（实测每次字号变化 1 秒以上）。不可见行保持旧高度，滚动进入可见区时由
-        /// Scroll/Resize 处理器补到当前高度；行模板保证之后新增的行直接使用新高度。
+        /// 虚拟模式的行在创建时取行模板的高度，之后改模板不会影响已有行。行高变化时重建行集合，
+        /// 让所有行统一使用新高度；滚动位置和选中内容按数据行恢复。代价与行数成正比
+        /// （14 列实测：1000 行约 3–10 毫秒，10 万行约 30 毫秒，100 万行约 80–230 毫秒），只在行高真的变化时执行。
         /// </summary>
-        /// <param name="height">目标行高（像素）。</param>
-        private void UpdateVisibleRowHeights(int height)
+        private void RecreateRowsForNewHeight()
         {
-            if (disposed || updatingRowHeights || !IsHandleCreated || Rows.Count == 0)
+            int count = dataTable.DefaultView.Count;
+            if (count == 0 || RowCount == 0)
             {
                 return;
             }
-            updatingRowHeights = true;
-            var fontHeights = new Dictionary<Font, int>();
-            var visibleColumnList = new List<int>(Columns.Count);
-            foreach (DataGridViewColumn column in Columns)
-                if (column.Visible) visibleColumnList.Add(column.Index);
-            int[] visibleColumns = visibleColumnList.ToArray();
-            SuspendLayout();
+
+            int firstDisplayed = IsHandleCreated ? FirstDisplayedScrollingRowIndex : -1;
+            List<SelectionEntry> selection = CaptureSelection();
+
+            mutatingRows = true;
             try
             {
-                // 缩小行高会露出更多行；反复计算范围，直到可见区稳定。
-                for (int pass = 0; pass <= Rows.Count; pass++)
+                RowCount = 0;
+                RowCount = count;
+                // 行集合已重建，原选中内容不复存在：强制按数据行重新选中；
+                // 选中内容没有变化时不补发通知（框架在重建期间的选中事件在这里被覆盖）。
+                selectionChangePending = RestoreSelection(selection, true);
+                if (firstDisplayed >= 0)
                 {
-                    int first;
-                    int count;
-                    if (!TryGetVisibleRowRange(out first, out count))
-                    {
-                        break;
-                    }
-                    bool changed = false;
-                    int last = Math.Min(Rows.Count, first + count);
-                    for (int i = first; i < last; i++)
-                    {
-                        int target = ComputeVisibleRowHeight(Rows[i], height, fontHeights, visibleColumns);
-                        int previous = Rows[i].Height;
-                        if (previous != target)
-                        {
-                            Rows[i].Height = target;
-                            changed |= Rows[i].Height != previous;
-                        }
-                    }
-                    if (!changed)
-                    {
-                        break;
-                    }
+                    FirstDisplayedScrollingRowIndex = Math.Min(firstDisplayed, count - 1);
                 }
             }
             finally
             {
-                ResumeLayout();
-                updatingRowHeights = false;
+                mutatingRows = false;
+                if (selectionChangePending)
+                {
+                    selectionChangePending = false;
+                    OnSelectionChanged(EventArgs.Empty);
+                }
             }
         }
 
-        private void OnScrollUpdateRowHeights(object sender, ScrollEventArgs e)
+        /// <summary>选中内容的一条记录：数据行、列（-1 表示整行）和变化前的显示行索引。</summary>
+        private readonly struct SelectionEntry
         {
-            if (e.ScrollOrientation == ScrollOrientation.VerticalScroll)
-                UpdateVisibleRowHeights(ComputeRowHeight());
+            public readonly DataRow Row;
+            public readonly int Column;
+            public readonly int DisplayIndex;
+
+            public SelectionEntry(DataRow row, int column, int displayIndex)
+            {
+                Row = row;
+                Column = column;
+                DisplayIndex = displayIndex;
+            }
         }
 
-        private void OnResizeUpdateRowHeights(object sender, EventArgs e)
+        /// <summary>行结构变化前按数据行记下选中内容（整行选择优先，其次单元格选择）。</summary>
+        private List<SelectionEntry> CaptureSelection()
         {
-            UpdateVisibleRowHeights(ComputeRowHeight());
+            var entries = new List<SelectionEntry>();
+            if (SelectedRows.Count > 0)
+            {
+                foreach (DataGridViewRow row in SelectedRows)
+                {
+                    DataRow dataRow = GetDataRowForDisplayIndex(row.Index);
+                    if (dataRow != null) entries.Add(new SelectionEntry(dataRow, -1, row.Index));
+                }
+            }
+            else
+            {
+                foreach (DataGridViewCell cell in SelectedCells)
+                {
+                    if (cell.RowIndex < 0) continue;
+                    DataRow dataRow = GetDataRowForDisplayIndex(cell.RowIndex);
+                    if (dataRow != null) entries.Add(new SelectionEntry(dataRow, cell.ColumnIndex, cell.RowIndex));
+                }
+            }
+            return entries;
+        }
+
+        /// <summary>
+        /// 行结构变化后按新的显示位置恢复选中内容：仍存在的行跟着数据行走，已被删除的行由原显示位置上的行接替。
+        /// <paramref name="force"/> 为真时即使显示位置没变也重新选中（行集合已重建，原选中内容不复存在）；
+        /// 原本没有选中时清掉框架在重建行集合时自动选中的首行。返回选中内容是否发生变化。
+        /// </summary>
+        private bool RestoreSelection(List<SelectionEntry> entries, bool force)
+        {
+            if (entries.Count == 0)
+            {
+                if (force) ClearSelection();
+                return false;
+            }
+
+            int count = RowCount;
+            var targets = new int[entries.Count];
+            bool changed = false;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                int displayIndex = GetDisplayIndexForDataRow(entries[i].Row);
+                if (displayIndex < 0)
+                {
+                    displayIndex = Math.Min(entries[i].DisplayIndex, count - 1);
+                    changed = true;
+                }
+                else if (displayIndex != entries[i].DisplayIndex)
+                {
+                    changed = true;
+                }
+                targets[i] = displayIndex;
+            }
+            if (!changed && !force)
+            {
+                return false;
+            }
+
+            ClearSelection();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (targets[i] < 0) continue;
+                if (entries[i].Column < 0) Rows[targets[i]].Selected = true;
+                else Rows[targets[i]].Cells[entries[i].Column].Selected = true;
+            }
+            return changed;
         }
 
         private static void WriteAllTextAtomic(string path, string content, bool overwrite = true)

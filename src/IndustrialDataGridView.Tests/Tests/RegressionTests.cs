@@ -68,7 +68,7 @@ namespace UniversalUtilities.Tests
                     grid.RemoveRow(0);
                     grid.InsertRow(0, Row("X"));
                     grid.InsertRow(0, Row("Y"));
-                    grid.Sort(grid.Columns["Name"], ListSortDirection.Descending);
+                    grid.SortBy(new[] { new SortDescriptor("Name", false) });
                     PumpUntil(() => (double)grid.Table.Rows[2]["Value"] == 99.0);
                     Assert.AreEqual("B", grid.Table.Rows[2]["Name"]);
                     Assert.AreEqual(1.0, grid.Table.Rows[3]["Value"]);
@@ -290,7 +290,9 @@ namespace UniversalUtilities.Tests
                     grid.Rows[0].Selected = true;
                     DataTable table = grid.Table;
                     Assert.ThrowsExactly<ArgumentException>(() => grid.ShowRows(new[] { Row("X"), Row("Y", "bad") }));
-                    Assert.AreSame(table, grid.DataSource);
+                    Assert.AreSame(table, grid.Table);
+                    Assert.IsNull(grid.DataSource, "虚拟模式不绑定数据源");
+                    Assert.AreEqual(2, grid.RowCount, "失败的重建不应改变行数");
                     Assert.AreEqual(2, grid.Table.Rows.Count);
                     Assert.AreSame(original, grid.GetItemAt(0));
                     Assert.AreSame(original, grid.GetSelectedItems().Single());
@@ -344,7 +346,62 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 缩小字号_新露出的行立即应用当前高度()
+        public void 增删行与行高变化_选中内容跟随原对象()
+        {
+            TestHelpers.RunSta(() =>
+            {
+                using (var form = new Form { Width = 640, Height = 420, ShowInTaskbar = false, Opacity = 0 })
+                using (var grid = new Grid { Dock = DockStyle.Fill })
+                using (var largeFont = new Font("Arial", 40f))
+                {
+                    var rows = new List<object[]>();
+                    for (int i = 0; i < 60; i++) rows.Add(Row("R" + i));
+                    object[] second = rows[1];
+                    form.Controls.Add(grid);
+                    grid.ShowRows(rows);
+                    form.Show();
+                    Application.DoEvents();
+                    grid.ClearSelection();
+                    grid.Rows[1].Selected = true;
+                    Assert.AreSame(second, grid.GetSelectedItems().Single());
+
+                    grid.InsertRow(0, Row("X"));
+                    Assert.AreSame(second, grid.GetSelectedItems().Single(), "插入行后选中内容应跟随原对象");
+
+                    grid.RemoveRow(0);
+                    Assert.AreSame(second, grid.GetSelectedItems().Single(), "删除其它行后选中内容应跟随原对象");
+
+                    grid.FirstDisplayedScrollingRowIndex = 20;
+                    grid.Font = largeFont;
+                    Application.DoEvents();
+                    Assert.AreSame(second, grid.GetSelectedItems().Single(), "行高变化重建行集合后选中内容应保留");
+                    Assert.AreEqual(20, grid.FirstDisplayedScrollingRowIndex, "行高变化重建行集合后滚动位置应保留");
+                    form.Close();
+                }
+            });
+        }
+
+        [TestMethod]
+        public void 宿主直接改视图过滤_行数与取值跟随()
+        {
+            TestHelpers.RunSta(() =>
+            {
+                using (var grid = new Grid())
+                {
+                    grid.ShowRows(new[] { Row("A", 1.0), Row("B", 2.0), Row("C", 3.0) });
+                    var handle = grid.Handle;
+                    grid.Table.DefaultView.RowFilter = "Value > 1.5";
+                    Assert.AreEqual(2, grid.RowCount, "宿主改 RowFilter 后行数应同步");
+                    Assert.AreEqual("B", (string)grid.Rows[0].Cells[0].Value, "取值按视图顺序");
+                    grid.Table.DefaultView.RowFilter = "";
+                    Assert.AreEqual(3, grid.RowCount);
+                    Assert.AreEqual("A", (string)grid.Rows[0].Cells[0].Value);
+                }
+            });
+        }
+
+        [TestMethod]
+        public void 缩小字号_所有行统一应用当前高度()
         {
             TestHelpers.RunSta(() =>
             {
@@ -358,12 +415,12 @@ namespace UniversalUtilities.Tests
                     form.Show();
                     Application.DoEvents();
                     int oldHeight = grid.Rows[99].Height;
+                    Assert.AreEqual(grid.RowTemplate.Height, oldHeight, "行高由行模板统一决定");
                     grid.ResetFontSize();
                     Application.DoEvents();
-                    var visible = grid.Rows.Cast<DataGridViewRow>().Where(r => r.Displayed).ToArray();
-                    Assert.IsTrue(visible.Length > 6);
-                    Assert.IsTrue(visible.All(r => r.Height == grid.RowTemplate.Height));
-                    Assert.AreEqual(oldHeight, grid.Rows[99].Height, "屏外行应继续按需更新，避免全表布局开销");
+                    Assert.IsTrue(grid.Rows[99].Height < oldHeight, "字号缩小后行高应随之变小");
+                    Assert.IsTrue(grid.Rows.Cast<DataGridViewRow>().All(r => r.Height == grid.RowTemplate.Height),
+                        "行高变化后重建行集合，所有行统一使用模板高度");
                     form.Close();
                 }
             });
@@ -377,7 +434,6 @@ namespace UniversalUtilities.Tests
                 var rows = DemoRows.CreateMany(500);
                 using (var grid = new DemoGrid())
                 {
-                    grid.BindingContext = new BindingContext();
                     grid.ShowRows(rows);
                     int[] liveColumns = new[] { "Value", "Engineering", "Max", "Min", "Average", "Count", "Alert", "Updated" }
                         .Select(grid.GetColumnIndex).ToArray();
@@ -392,11 +448,11 @@ namespace UniversalUtilities.Tests
                     {
                         Assert.AreEqual(rows[i].Alert, grid.Table.Rows[i]["Alert"], "报警状态必须与当前业务对象一致");
                     }
-                    grid.Sort(grid.Columns["Alert"], ListSortDirection.Descending);
+                    grid.SortBy(new[] { new SortDescriptor("Alert", false) });
                     bool seenHealthy = false;
-                    foreach (DataGridViewRow displayed in grid.Rows)
+                    for (int i = 0; i < grid.Table.DefaultView.Count; i++)
                     {
-                        var view = (DataRowView)displayed.DataBoundItem;
+                        DataRowView view = grid.Table.DefaultView[i];
                         bool alarm = rows[(int)view["Id"] - 1].Alert;
                         if (!alarm) seenHealthy = true;
                         else Assert.IsFalse(seenHealthy, "报警行应排在全部非报警行之前");

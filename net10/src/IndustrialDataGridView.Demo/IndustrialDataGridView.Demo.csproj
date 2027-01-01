@@ -8,6 +8,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RootNamespace>IndustrialDataGridView.Demo</RootNamespace>
     <AssemblyName>IndustrialDataGridView.Demo</AssemblyName>
+    <Version>1.0.1</Version>
     <LangVersion>7.3</LangVersion>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>

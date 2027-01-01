@@ -315,7 +315,7 @@ namespace UniversalUtilities.Tests
                     var grid = (IndustrialDataGridView.Demo.DemoGrid)type.GetField("grid", flags).GetValue(form);
                     grid.LayoutFile = Path.Combine(dir, "demo.json"); form.Show();
                     ((System.Windows.Forms.Timer)type.GetField("timer", flags).GetValue(form)).Stop();
-                    grid.Sort(grid.Columns["Alert"], ListSortDirection.Descending);
+                    grid.SortBy(new[] { new SortDescriptor("Alert", false) });
                     var tick = type.GetMethod("OnTick", flags);
                     for (int i = 0; i < 40; i++) tick.Invoke(form, new object[] { null, EventArgs.Empty });
                     foreach (int index in grid.GetVisibleDataRowIndexes()) {
@@ -324,10 +324,10 @@ namespace UniversalUtilities.Tests
                         Assert.AreEqual(item.Value, grid.Table.Rows[index]["Value"]);
                     }
                     Assert.AreEqual(0L, grid.FailedCellUpdateCount);
-                    grid.Sort(grid.Columns["Id"], ListSortDirection.Descending);
+                    grid.SortBy(new[] { new SortDescriptor("Id", false) });
                     ((Button)type.GetField("addButton", flags).GetValue(form)).PerformClick();
-                    Assert.AreEqual(501, grid.Table.Rows.Count);
-                    Assert.AreEqual(501, ((DataRowView)grid.Rows[grid.FirstDisplayedScrollingRowIndex].DataBoundItem)["Id"]);
+                    Assert.AreEqual(8001, grid.Table.Rows.Count);
+                    Assert.AreEqual(8001, grid.GetItemAt(grid.GetVisibleDataRowIndexes()[0]).Id, "新增行应排在最前并滚动到可见区");
                     form.Close(); Assert.IsTrue(File.Exists(grid.LayoutFile));
                 }} finally { TestHelpers.DeleteDirectory(dir); }
             });

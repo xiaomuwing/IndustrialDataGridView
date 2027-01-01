@@ -75,10 +75,8 @@ namespace UniversalUtilities.Tests
 
         private static TestGrid CreateGrid()
         {
-            var grid = new TestGrid(Columns());
-            grid.BindingContext = new BindingContext();
-            grid.DataSource = grid.Table;
-            return grid;
+            // 控件固定使用虚拟模式，不绑定 DataSource。
+            return new TestGrid(Columns());
         }
 
         private static List<ColumnStruct> SortableColumns()
@@ -127,8 +125,11 @@ namespace UniversalUtilities.Tests
                     Assert.AreEqual(160, grid.Columns[0].Width);
                     Assert.AreEqual(140, grid.Columns[1].Width);
                     Assert.AreEqual(3, grid.ColumnDefinitions.Count);
-                    Assert.AreEqual(IndustrialDataGridView<Row>.MaxRowCount, 1000);
+                    Assert.AreEqual(100000, IndustrialDataGridView<Row>.MaxRowCount);
+                    Assert.AreEqual(IndustrialDataGridView<Row>.MaxRowCount, grid.RowLimit, "默认行上限");
                     Assert.AreEqual(IndustrialDataGridView<Row>.MaxColumnCount, 256);
+                    Assert.IsTrue(grid.VirtualMode, "控件固定使用虚拟模式");
+                    Assert.IsNull(grid.DataSource, "虚拟模式不绑定数据源");
                 }
             });
         }
@@ -372,17 +373,27 @@ namespace UniversalUtilities.Tests
         }
 
         [TestMethod]
-        public void 行操作_应遵守1000行上限与GetRowValues长度约定()
+        public void 行操作_应遵守行上限与GetRowValues长度约定()
         {
             TestHelpers.RunSta(() =>
             {
                 using (var grid = CreateGrid())
                 {
-                    grid.ShowRows(Rows(1000));
-                    Assert.AreEqual(1000, grid.Table.Rows.Count);
-                    Assert.ThrowsExactly<ArgumentException>(() => grid.ShowRows(Rows(1001)));
+                    Assert.AreEqual(IndustrialDataGridView<Row>.MaxRowCount, grid.RowLimit, "默认行上限放宽到十万行");
+                    grid.RowLimit = 5;
+                    grid.ShowRows(Rows(5));
+                    Assert.AreEqual(5, grid.Table.Rows.Count);
+                    Assert.ThrowsExactly<ArgumentException>(() => grid.ShowRows(Rows(6)));
                     Assert.ThrowsExactly<InvalidOperationException>(() => grid.AppendRow(new Row()));
-                    Assert.AreEqual(1000, grid.Table.Rows.Count, "超限失败不应改动现有数据");
+                    Assert.AreEqual(5, grid.Table.Rows.Count, "超限失败不应改动现有数据");
+                    Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => grid.RowLimit = 0);
+                }
+
+                using (var big = CreateGrid())
+                {
+                    big.ShowRows(Rows(1500));
+                    Assert.AreEqual(1500, big.Table.Rows.Count);
+                    Assert.AreEqual(1500, big.RowCount, "虚拟模式下行数只与 RowCount 同步");
                 }
 
                 using (var bad = new BadGrid(Columns()))
@@ -424,25 +435,25 @@ namespace UniversalUtilities.Tests
             {
                 using (var grid = new TestGrid(SortableColumns()))
                 {
-                    grid.BindingContext = new BindingContext();
-                    grid.DataSource = grid.Table;
                     // 可排序列由控件自己处理表头点击（Programmatic），这样 Shift+单击才能追加排序列。
                     Assert.AreEqual(DataGridViewColumnSortMode.Programmatic, grid.Columns[0].SortMode);
                     Assert.AreEqual(DataGridViewColumnSortMode.NotSortable, grid.Columns[1].SortMode);
+                    Assert.ThrowsExactly<InvalidOperationException>(() => grid.Sort(grid.Columns[0], ListSortDirection.Descending));
 
                     var items = Rows(4);
                     grid.ShowRows(items);
                     grid.ClearSelection();
 
-                    grid.Sort(grid.Columns[0], ListSortDirection.Descending);
+                    grid.SortBy(new[] { new SortDescriptor("Name", false) });
                     Assert.AreEqual("CH3", (string)grid.Rows[0].Cells[0].Value);
+                    Assert.AreEqual(SortOrder.Descending, grid.Columns[0].HeaderCell.SortGlyphDirection, "列头箭头由控件设置");
                     grid.Rows[0].Selected = true;
                     IReadOnlyList<Row> selected = grid.GetSelectedItems();
                     Assert.AreEqual(1, selected.Count);
                     Assert.AreSame(items[3], selected[0], "排序后选中行应映射回正确的对象");
 
                     grid.ClearSelection();
-                    grid.Sort(grid.Columns[0], ListSortDirection.Ascending);
+                    grid.SortBy(new[] { new SortDescriptor("Name", true) });
                     grid.Rows[0].Selected = true;
                     selected = grid.GetSelectedItems();
                     Assert.AreSame(items[0], selected[0]);

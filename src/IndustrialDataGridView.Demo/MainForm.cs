@@ -79,8 +79,8 @@ namespace IndustrialDataGridView.Demo
                 grid.GetColumnIndex("Updated")
             };
 
-            rows.AddRange(DemoRows.CreateMany(500));
-            nextId = 501;
+            rows.AddRange(DemoRows.CreateMany(8000));
+            nextId = 8001;
             grid.ShowRows(rows);
             BuildUi();
             columnMenu.Opening += delegate { RefreshColumnMenu(); };
@@ -159,21 +159,28 @@ namespace IndustrialDataGridView.Demo
 
             addButton = MakeButton("添加行", 74, delegate
             {
-                if (rows.Count >= IndustrialDataGridView<DemoRow>.MaxRowCount)
+                if (rows.Count >= grid.RowLimit)
                 {
-                    SetMessage("已达到 1000 行上限");
+                    SetMessage("已达到 " + grid.RowLimit + " 行上限");
                     return;
                 }
                 DemoRow row = DemoRows.Create(nextId++);
+                int dataIndex = rows.Count;
                 grid.AppendRow(row);
                 rows.Add(row);
-                foreach (DataGridViewRow displayed in grid.Rows)
+                // 虚拟模式没有 DataBoundItem：按可见区返回的数据行号找到新行的显示位置。
+                int first;
+                int count;
+                if (grid.TryGetVisibleRowRange(out first, out count))
                 {
-                    var view = displayed.DataBoundItem as DataRowView;
-                    if (view != null && (int)view["Id"] == row.Id)
+                    IReadOnlyList<int> visibleDataRows = grid.GetVisibleDataRowIndexes();
+                    for (int i = 0; i < visibleDataRows.Count; i++)
                     {
-                        grid.FirstDisplayedScrollingRowIndex = displayed.Index;
-                        break;
+                        if (visibleDataRows[i] == dataIndex)
+                        {
+                            grid.FirstDisplayedScrollingRowIndex = first + i;
+                            break;
+                        }
                     }
                 }
                 UpdateVisibleDataRows();
@@ -437,11 +444,11 @@ namespace IndustrialDataGridView.Demo
 
         private void UpdateStatus()
         {
-            rowsLabel.Text = "行数: " + rows.Count + "/" + IndustrialDataGridView<DemoRow>.MaxRowCount;
+            rowsLabel.Text = "行数: " + rows.Count + "/" + grid.RowLimit;
             int selected = grid.GetSelectedItems().Count;
             selectedLabel.Text = "选中: " + selected;
             deleteButton.Enabled = selected > 0;
-            addButton.Enabled = rows.Count < IndustrialDataGridView<DemoRow>.MaxRowCount;
+            addButton.Enabled = rows.Count < grid.RowLimit;
 
             int first;
             int count;
